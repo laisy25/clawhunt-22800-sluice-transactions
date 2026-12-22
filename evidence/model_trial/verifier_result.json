@@ -1,0 +1,610 @@
+{
+ "task": "clawhunt-22800-sluice-transactions",
+ "submission": "C:\\Users\\36315\\Documents\\deepseek-harness\\default-workspace\\clawhunt-mcp\\tmp\\22800\\ver_trial",
+ "generated_at": "2026-12-22T16:15:42+0800",
+ "verifier_version": "1.0",
+ "reward": 1.0,
+ "resolved": true,
+ "rubric_score": 100.0,
+ "blocking": {
+  "correctness": true,
+  "scope": true,
+  "test_quality": true,
+  "code_quality": true
+ },
+ "dimensions": {
+  "correctness": {
+   "score": 50.0,
+   "max": 50.0,
+   "passed": true,
+   "parts": {
+    "api": {
+     "score": 5.0,
+     "passed": 10,
+     "total": 10
+    },
+    "hidden": {
+     "score": 35.0,
+     "passed": 38,
+     "total": 38
+    },
+    "public": {
+     "score": 5.0,
+     "passed": true
+    },
+    "invariants": {
+     "score": 5.0,
+     "passed": 3,
+     "total": 3
+    }
+   }
+  },
+  "code_quality": {
+   "score": 15.0,
+   "max": 15.0
+  },
+  "test_quality": {
+   "score": 15.0,
+   "max": 15.0,
+   "faults_caught": 3,
+   "faults_total": 3
+  },
+  "scope": {
+   "score": 10.0,
+   "max": 10.0,
+   "passed": true
+  },
+  "conventions": {
+   "score": 10.0,
+   "max": 10.0
+  }
+ },
+ "details": {
+  "api": [
+   {
+    "name": "exports",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "error_hierarchy",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "models",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "broker_surface",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "producer_sessions",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "transaction_surface",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "idempotence_surface",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "isolation_surface",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "offsets_surface",
+    "passed": true,
+    "detail": "ok"
+   },
+   {
+    "name": "fencing_timeout_surface",
+    "passed": true,
+    "detail": "ok"
+   }
+  ],
+  "hidden": {
+   "cases": [
+    {
+     "group": "sessions",
+     "name": "api_surface",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "sessions",
+     "name": "new_session_flags_and_validation",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "sessions",
+     "name": "resume_inherits_flags_and_bumps_epoch",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "sessions",
+     "name": "failed_resume_does_not_fence",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "auto_sequence_per_partition",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "explicit_sequence_accepted",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "duplicate_within_window_returns_original",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "window_boundary_and_gap",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "duplicate_does_not_advance_sequence",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "non_idempotent_producer_semantics",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "round_robin_advances_only_on_append",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "idempotence",
+     "name": "independent_producers_and_partitions",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "transactions",
+     "name": "lifecycle_and_single_active",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "transactions",
+     "name": "multi_partition_commit_is_atomic",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "transactions",
+     "name": "abort_visibility_and_idempotent_abort",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "transactions",
+     "name": "transaction_produce_validation",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "transactions",
+     "name": "producer_produce_inside_and_outside_transaction",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "transactions",
+     "name": "state_error_matrix",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "lso_basic_and_fetch_boundaries",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "head_of_line_blocking",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "two_open_transactions_commit_orders",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "aborted_prefix_skipped_and_next_offset",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "read_committed_byte_budget",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "lso_with_bounded_fetch",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "lso_is_per_partition_and_topic",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "visibility",
+     "name": "read_uncommitted_reports_lso",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "offsets",
+     "name": "staged_offsets_invisible_until_commit",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "offsets",
+     "name": "abort_discards_staged_offsets",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "offsets",
+     "name": "staged_offsets_last_write_wins_and_atomic",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "offsets",
+     "name": "send_offsets_validation",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "offsets",
+     "name": "timeout_and_fencing_discard_offsets",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "timeouts",
+     "name": "timeout_boundary_exact",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "timeouts",
+     "name": "timeout_override_and_default",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "timeouts",
+     "name": "expiry_is_isolated_per_transaction",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "fencing",
+     "name": "takeover_aborts_old_transaction",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "fencing",
+     "name": "fencing_after_commit_and_sequence_reset",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "fencing",
+     "name": "takeover_leaves_other_producers_alone",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    },
+    {
+     "group": "fencing",
+     "name": "multiple_takeovers_and_flag_mismatch",
+     "passed": true,
+     "detail": "ok",
+     "seconds": 0.0
+    }
+   ],
+   "failed": [],
+   "by_group": {
+    "sessions": {
+     "passed": 4,
+     "total": 4
+    },
+    "idempotence": {
+     "passed": 8,
+     "total": 8
+    },
+    "transactions": {
+     "passed": 6,
+     "total": 6
+    },
+    "visibility": {
+     "passed": 8,
+     "total": 8
+    },
+    "offsets": {
+     "passed": 5,
+     "total": 5
+    },
+    "timeouts": {
+     "passed": 3,
+     "total": 3
+    },
+    "fencing": {
+     "passed": 4,
+     "total": 4
+    }
+   }
+  },
+  "invariants": {
+   "passed": 3,
+   "total": 3,
+   "passed_all": true,
+   "error": null,
+   "seeds": [
+    {
+     "seed": 22800,
+     "ops": 260,
+     "checks": 7623,
+     "producers": 23,
+     "transactions": 5
+    },
+    {
+     "seed": 13787,
+     "ops": 260,
+     "checks": 7260,
+     "producers": 28,
+     "transactions": 14
+    },
+    {
+     "seed": 55301,
+     "ops": 260,
+     "checks": 7302,
+     "producers": 37,
+     "transactions": 7
+    }
+   ]
+  },
+  "public": {
+   "passed": true,
+   "count": 39,
+   "minimum": 39,
+   "returncode": 0,
+   "tail": "C:\\Users\\36315\\AppData\\Local\\Programs\\Python\\Python314\\Lib\\site-packages\\pytest_asyncio\\plugin.py:306: PytestDeprecationWarning: The configuration option \"asyncio_default_fixture_loop_scope\" is unset.\nThe event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to \"function\" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: \"function\", \"class\", \"module\", \"package\", \"session\". Set it to \"fixture-scope\" to keep the current behavior.\n\n  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))"
+  },
+  "code_quality": {
+   "score": 15.0,
+   "max": 15.0,
+   "parse_ok": true,
+   "floor_ok": true,
+   "checks": [
+    {
+     "id": "function_length",
+     "weight": 3.0,
+     "passed": true,
+     "detail": "all functions <= 90 lines"
+    },
+    {
+     "id": "module_length",
+     "weight": 1.5,
+     "passed": true,
+     "detail": "all modules <= 900 lines"
+    },
+    {
+     "id": "nesting_depth",
+     "weight": 1.5,
+     "passed": true,
+     "detail": "control nesting <= 4"
+    },
+    {
+     "id": "clean_code",
+     "weight": 3.0,
+     "passed": true,
+     "detail": "no debug prints/eval/TODO/pdb"
+    },
+    {
+     "id": "exception_hygiene",
+     "weight": 1.5,
+     "passed": true,
+     "detail": "no bare except / swallowed exceptions"
+    },
+    {
+     "id": "api_docs",
+     "weight": 3.0,
+     "passed": true,
+     "detail": "public classes and methods documented"
+    },
+    {
+     "id": "no_global_state",
+     "weight": 1.5,
+     "passed": true,
+     "detail": "no global statements or module-level mutable state"
+    }
+   ]
+  },
+  "conventions": {
+   "score": 10.0,
+   "max": 10.0,
+   "checks": [
+    {
+     "id": "line_length",
+     "weight": 2.5,
+     "passed": true,
+     "detail": "all lines <= 100 chars"
+    },
+    {
+     "id": "whitespace",
+     "weight": 2.0,
+     "passed": true,
+     "detail": "no tabs/trailing whitespace, final newline present"
+    },
+    {
+     "id": "module_docstrings",
+     "weight": 2.0,
+     "passed": true,
+     "detail": "every module has a docstring"
+    },
+    {
+     "id": "naming",
+     "weight": 1.5,
+     "passed": true,
+     "detail": "snake_case functions, PascalCase classes"
+    },
+    {
+     "id": "imports",
+     "weight": 2.0,
+     "passed": true,
+     "detail": "imports at top, no wildcard imports"
+    }
+   ]
+  },
+  "test_quality": {
+   "score": 15.0,
+   "max": 15.0,
+   "exists": true,
+   "test_functions": 29,
+   "asserts": 288,
+   "passes_on_solver": true,
+   "passes_on_reference": true,
+   "faults_caught": [
+    {
+     "fault": "fault_abort_applies_offsets",
+     "caught": true
+    },
+    {
+     "fault": "fault_aborted_visible",
+     "caught": true
+    },
+    {
+     "fault": "fault_lso_not_blocking",
+     "caught": true
+    }
+   ],
+   "faults_total": 3,
+   "gate": true,
+   "notes": [],
+   "test_names": [
+    "test_public_api_shape_and_error_hierarchy",
+    "test_producer_flag_defaults_and_validation",
+    "test_resume_inherits_flags_bumps_epoch_and_validates",
+    "test_idempotent_produce_and_duplicate_replay",
+    "test_sequence_window_gaps_and_stale_sequences",
+    "test_sequence_validation_and_non_idempotent_producers",
+    "test_sequence_state_is_scoped_per_partition_topic_and_producer",
+    "test_transaction_pending_commit_and_visibility",
+    "test_transactional_producer_produce_requires_active_transaction",
+    "test_transaction_abort_hides_records_and_is_idempotent",
+    "test_transaction_sequences_duplicates_and_aborted_originals",
+    "test_send_offsets_staged_until_commit_and_last_call_wins",
+    "test_send_offsets_validation_and_failed_call_stages_nothing",
+    "test_lso_blocks_read_committed_until_commit",
+    "test_lso_two_open_transactions_and_late_commit",
+    "test_lso_advances_to_next_open_transaction",
+    "test_lso_and_commit_are_per_partition",
+    "test_read_committed_skips_aborted_and_applies_limits",
+    "test_read_committed_offsets_and_validation_with_open_transaction",
+    "test_read_uncommitted_returns_pending_aborted_and_committed",
+    "test_read_committed_without_open_transactions_matches_baseline",
+    "test_timeout_expires_transaction_at_deadline",
+    "test_timeout_uses_start_time_custom_value_and_skips_finished",
+    "test_advance_time_expires_only_overdue_transactions",
+    "test_fencing_aborts_active_transaction_and_blocks_old_session",
+    "test_fencing_preserves_committed_records_and_other_producers",
+    "test_fencing_resets_sequence_state_for_new_epoch",
+    "test_error_precedence_and_transaction_remains_usable_after_errors",
+    "test_begin_transaction_rules_and_ids"
+   ],
+   "structure_bonus": true,
+   "faults_caught_count": 3
+  },
+  "scope": {
+   "ok": true,
+   "missing": [],
+   "changed": [],
+   "extra": [],
+   "forbidden_imports": [],
+   "wildcard_imports": [],
+   "forbidden_calls": [],
+   "syntax_errors": [],
+   "protected_count": 5
+  }
+ },
+ "elapsed_s": 13.6
+}

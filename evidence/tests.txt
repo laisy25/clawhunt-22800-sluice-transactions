@@ -1,0 +1,28 @@
+Sluice task package — reference solution test evidence
+Environment: Python 3.14.0 on win32
+Workspace: fresh copy of harbor/environment/workspace + harbor/solution applied
+
+===== python -m pytest tests/test_public.py -q =====
+.......................................                                  [100%]
+39 passed in 0.60s
+C:\Users\36315\AppData\Local\Programs\Python\Python314\Lib\site-packages\pytest_asyncio\plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+===== python -m pytest tests/test_transactions.py -q =====
+..........................                                               [100%]
+26 passed in 0.68s
+C:\Users\36315\AppData\Local\Programs\Python\Python314\Lib\site-packages\pytest_asyncio\plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+===== python -m pytest -q  (public + reference regression) =====
+.................................................................        [100%]
+65 passed in 0.66s
+C:\Users\36315\AppData\Local\Programs\Python\Python314\Lib\site-packages\pytest_asyncio\plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+===== python -m ruff check sluice tests =====
+All checks passed!
+exit codes: public=0 reference=0 all=0 ruff=0

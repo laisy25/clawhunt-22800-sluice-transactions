@@ -1,0 +1,16 @@
+{
+  "task": "clawhunt-22800-sluice-transactions",
+  "allowed": [
+    "sluice/**",
+    "tests/test_transactions.py"
+  ],
+  "protected": {
+    ".gitignore": "80bb8c5304825b07aafd3d9a0699daebaad5f335dcf6b8befd4dc39d75a6d490",
+    "docs/SPEC.md": "ad936dfa343a8e95d42f78b96eabcfdda5a5af0d0323960dae9c3a6c86a97574",
+    "pyproject.toml": "475628a45347ba18b5ca934a20cb16dfc13e659e81c5d8615fbb85b7935af6dc",
+    "README.md": "195824a450496f0032b7f1ee0424730dc6c5d08b3322d47cd5da5e483d35d901",
+    "tests/test_public.py": "1b68d90496132d1649293ebe5960d52b75139c209370d217b45cc7f0287f3c13"
+  },
+  "protected_count": 5,
+  "instruction_sha256": "413b512f390b4151528fec336e6e62bc8b97d64b05331bd3417d7e682cb667b7"
+}

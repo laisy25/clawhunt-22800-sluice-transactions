@@ -1,0 +1,71 @@
+SluiceMQ (#22800) strong-model trial — provenance and verifiable anchors
+=======================================================================
+
+Model            : DeepSeek V4.1 Flash (model id: deepseek-v4.1-flash-agent),
+                   DeepSeek Harness subagent in agent mode with file + terminal tools.
+Trial subagent   : bid-22800/trial-solver (delegated by bid-22800)
+Date / time      : 2026-12-22, 15:52-16:09 Asia/Shanghai (about 17 minutes; budget 35 min)
+Isolation        : separate workspace clawhunt-mcp/tmp/22800/trial/workspace containing
+                   only a clean copy of the starter, docs/SPEC.md and TASK.md. The
+                   reference solution, hidden cases, hidden oracle, injected faults,
+                   the verifier and all evidence were absent from the trial directory
+                   and the model was instructed to read/write only inside it.
+Prompt           : prompt.md (the task statement handed to the model; identical to
+                   TASK.md / harbor/instruction.md at trial time). docs/SPEC.md was
+                   part of the starter workspace.
+Materials visible: harbor/environment/workspace/** (starter: sluice/{__init__,errors,
+                   model,broker,transaction}.py, tests/test_public.py, docs/SPEC.md,
+                   README.md, pyproject.toml, .gitignore) + TASK.md.
+Not visible      : harbor/solution/**, harbor/tests/verifier/**, tests/verifier/**,
+                   oracle.py, faults/**, hidden_cases.py, invariants.py, evidence/**.
+
+Timeline anchors (file modification times in the trial workspace, local time)
+------------------------------------------------------------------------------
+15:52  trial started (workspace copied 15:51)
+15:59:04  sluice/broker.py rewritten
+15:59:20  sluice/transaction.py rewritten
+16:07:56  tests/test_transactions.py completed (29 tests, 1,040 lines)
+16:08:46  REPORT.md written
+16:09  final summary returned to the delegating agent
+
+Artifacts (SHA-256 of the collected submission files)
+-----------------------------------------------------
+See submission/MANIFEST.sha256 for sluice/* and tests/test_transactions.py.
+report.md is the model's REPORT.md, copied verbatim.
+trial.diff is the unified diff of submission vs the final starter (3 files:
+sluice/broker.py, sluice/transaction.py, tests/test_transactions.py).
+
+Grading
+-------
+After the trial ended, the submission was graded by
+  python harbor/tests/verifier/run_verifier.py --submission <trial copy>
+on a workspace consisting of the final starter + the trial's sluice/ and
+tests/test_transactions.py (TASK.md and REPORT.md were excluded as trial
+scaffolding/report, matching the Harbor /app layout). Result:
+verifier_result.json = 100.00/100, resolved=true, reward=1.
+The model did not see the hidden verifier or its result.
+
+Post-trial package revision (disclosed)
+---------------------------------------
+The model's REPORT.md listed 10 spec ambiguities. For ambiguity #1 (round-robin
+counter timing) the package adopted the model's reading: the counter advances
+only after a real append. docs/SPEC.md section 2.3 was clarified, the starter
+and reference were aligned, and one hidden case
+(round_robin_advances_only_on_append) was added. The trial submission was
+re-graded on the final package and still scores 100.00 with 38/38 hidden cases.
+The trial diff was regenerated against the final starter; the model had not
+modified docs/SPEC.md, so the diff still contains only the three submission
+files.
+
+Honesty notes
+-------------
+- DeepSeek Harness does not expose an underlying API request id or exact build
+  number to the subagent; none is fabricated here.
+- Self-reported verification in report.md (40-seed x 800-op self-written oracle
+  differential, 10 self-injected faults) was performed by the model in scratch
+  files it removed before finishing; it is reported as the model's own claim.
+  The independent re-runs done by the package author are:
+  * 68 passed / ruff clean in a fresh copy of the trial workspace;
+  * the hidden verifier result in verifier_result.json (100.00 / resolved).
+- Only DeepSeek V4.1 Flash was available through the local gateway for this
+  trial; no other strong model was tested.

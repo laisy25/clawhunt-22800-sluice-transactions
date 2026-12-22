@@ -1,0 +1,41 @@
+{
+  "model": "DeepSeek V4.1 Flash",
+  "model_id": "deepseek-v4.1-flash-agent",
+  "harness": "DeepSeek Harness subagent (agent mode: file + terminal tools)",
+  "trial_agent": "bid-22800/trial-solver",
+  "date_local": "2026-12-22",
+  "start_local": "15:52",
+  "end_local": "16:09",
+  "actual_minutes": 17,
+  "budget_minutes": 35,
+  "isolation": "clean starter copy + docs/SPEC.md + TASK.md only; no reference/hidden/verifier/oracle/faults present",
+  "deliverables": {
+    "sluice/broker.py": {"lines": 609, "bytes": 26019},
+    "sluice/transaction.py": {"lines": 370, "bytes": 14688},
+    "tests/test_transactions.py": {"lines": 1040, "bytes": 44460, "test_functions": 29, "asserts": 288},
+    "REPORT.md": {"lines": 181, "bytes": 10777}
+  },
+  "self_reported": {
+    "pytest": "68 passed (39 public + 29 new)",
+    "ruff": "All checks passed!",
+    "self_oracle": "40 seeds x 800 ops (32,000 ops) matched",
+    "self_mutations": "10/10 caught by new tests"
+  },
+  "verifier": {
+    "result": "verifier_result.json",
+    "rubric_score": 100.0,
+    "resolved": true,
+    "reward": 1.0,
+    "hidden_cases": "38/38",
+    "invariant_seeds": "3/3 (22,185 checks)",
+    "test_quality": "15/15 (29 tests, 288 asserts, 3/3 faults caught)",
+    "scope": "10/10 (0 changed, 0 extra)"
+  },
+  "limitations": [
+    "single model, single run",
+    "no other strong model available through the local gateway",
+    "no Harbor/Docker container was used for the trial",
+    "grader and trial model are from the same DeepSeek family",
+    "hidden grading was post-hoc; the model never saw hidden cases/oracle/faults"
+  ]
+}

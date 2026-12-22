@@ -1,0 +1,5 @@
+rubric=42.00/100 resolved=False reward=0 | correctness=False scope=True tests=False quality=True
+failed api checks: producer_sessions, transaction_surface, idempotence_surface, isolation_surface, offsets_surface, fencing_timeout_surface
+failed hidden cases: 38/38 (first: api_surface — NotImplementedError: producer sessions are not implemented yet)
+invariants error: InvariantMismatch: seed=22800 op#0 [new_producer]: submission=('err', 'NotImplementedError') oracle=('ok', (1, 0, True, True))
+public=39 (min 39); quality=15.0/15 conventions=10.0/10 scope=10.0/10 tests=0.0/15 faults=0/0

@@ -1,0 +1,43 @@
+schema_version = "1.4"
+
+[task]
+name = "laisy25/sluice-transactions"
+authors = [{ name = "laisy25" }]
+description = "Implement idempotent producers, atomic multi-partition transactions, staged consumer-offset commits, read_committed isolation with last stable offsets, timeouts and epoch fencing in a small in-process message broker."
+keywords = [
+  "feature-implementation",
+  "message-middleware",
+  "transactions",
+  "idempotence",
+  "isolation-levels",
+  "python",
+  "expert",
+]
+
+[metadata]
+difficulty = "expert"
+category = "feature-implementation"
+domain = "message-middleware"
+task_id = "clawhunt-22800"
+source = "clawhunt-22800"
+license = "MIT (code) + CC BY 4.0 (docs)"
+estimated_agent_time_minutes = 60
+rubric = "RUBRIC.md (repository root); executable scoring in tests/verifier/run_verifier.py"
+blocking_criteria = "BLOCKING_CRITERIA.md (repository root)"
+
+[verifier]
+timeout_sec = 900.0
+
+[agent]
+timeout_sec = 3600.0
+
+[environment]
+build_timeout_sec = 900.0
+workdir = "/app"
+network_mode = "no-network"
+cpus = 1
+memory_mb = 2048
+storage_mb = 4096
+
+[solution]
+env = {}

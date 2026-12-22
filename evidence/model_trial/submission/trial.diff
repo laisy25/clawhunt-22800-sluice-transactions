@@ -1,0 +1,2000 @@
+﻿diff --git a/sluice/broker.py b/sluice/broker.py
+index 7ca8eb2..de7193d 100644
+--- a/sluice/broker.py
++++ b/sluice/broker.py
+@@ -1,10 +1,9 @@
+-"""Sluice broker: topics, partitioned logs, offset commits and the broker clock.
++"""Sluice broker: topics, partitioned logs, offsets, producers and transactions.
+ 
+-The broker is an in-process, single-threaded, append-only log service.  This
+-module implements the baseline (non-transactional) behaviour.  Transactional
+-messaging -- idempotent producers, transactions, ``read_committed`` isolation,
+-last stable offsets and atomic offset commits -- is specified in
+-``docs/SPEC.md`` and is not implemented yet.
++The broker is an in-process, single-threaded, append-only log service.  It owns
++a deterministic clock, idempotent and transactional producer sessions, atomic
++multi-partition transactions, staged consumer-group offsets and the
++last-stable-offset bookkeeping used by ``read_committed`` fetches.
+ """
+ 
+ from __future__ import annotations
+@@ -16,9 +15,11 @@ from .errors import (
+     OffsetOutOfRangeError,
+     TopicExistsError,
+     UnknownPartitionError,
++    UnknownProducerError,
+     UnknownTopicError,
+ )
+-from .model import FetchResult, ProduceResult, Record
++from .model import FetchResult, ProduceResult, Record, TransactionState
++from .transaction import Producer, Transaction
+ 
+ DEFAULT_TRANSACTION_TIMEOUT_MS = 60_000
+ ISOLATION_LEVELS = ("read_uncommitted", "read_committed")
+@@ -43,16 +44,41 @@ def payload_size(value: Any) -> int:
+ 
+ 
+ class _Partition:
+-    """In-memory append-only log for one partition."""
++    """In-memory append-only log plus per-record visibility states."""
+ 
+     def __init__(self) -> None:
++        """Initialise an empty partition."""
+         self.records: list[Record] = []
++        self.states: list[str] = []
++        self.open_transactions: dict[int, int] = {}
+ 
+     @property
+     def high_watermark(self) -> int:
+         """Next offset that will be assigned by an append."""
+         return len(self.records)
+ 
++    @property
++    def last_stable_offset(self) -> int:
++        """Smallest first offset of open transactions, or the high watermark."""
++        if not self.open_transactions:
++            return len(self.records)
++        return min(self.open_transactions.values())
++
++    def append(self, record: Record, state: str) -> int:
++        """Append ``record`` with visibility ``state`` and return its offset."""
++        offset = len(self.records)
++        self.records.append(record)
++        self.states.append(state)
++        return offset
++
++    def set_state(self, offset: int, state: str) -> None:
++        """Set the visibility state of the record stored at ``offset``."""
++        self.states[offset] = state
++
++    def state_at(self, offset: int) -> str:
++        """Return the visibility state of the record stored at ``offset``."""
++        return self.states[offset]
++
+ 
+ class Broker:
+     """An in-process partitioned message broker.
+@@ -64,6 +90,7 @@ class Broker:
+     """
+ 
+     def __init__(self, transaction_timeout_ms: int = DEFAULT_TRANSACTION_TIMEOUT_MS) -> None:
++        """Create an empty broker with the given default transaction lifetime."""
+         if (
+             not isinstance(transaction_timeout_ms, int)
+             or isinstance(transaction_timeout_ms, bool)
+@@ -75,6 +102,10 @@ class Broker:
+         self._topics: dict[str, list[_Partition]] = {}
+         self._round_robin: dict[str, int] = {}
+         self._offsets: dict[tuple[str, str, int], int] = {}
++        self._producers: dict[int, Producer] = {}
++        self._next_producer_id = 1
++        self._active_transactions: dict[int, Transaction] = {}
++        self._next_transaction_id = 1
+ 
+     # ------------------------------------------------------------------
+     # clock
+@@ -88,15 +119,23 @@ class Broker:
+     def advance_time(self, ms: int) -> int:
+         """Advance the broker clock by ``ms`` milliseconds and return ``now_ms``.
+ 
+-        ``ms`` must be a non-negative integer.  In the baseline the clock only
+-        tells time; transactional implementations must also expire transactions
+-        whose deadline has been reached.
++        ``ms`` must be a non-negative integer.  After moving the clock, every
++        active transaction whose deadline has been reached is aborted with
++        reason "timeout" in ascending transaction-id order.
+         """
+         if not isinstance(ms, int) or isinstance(ms, bool) or ms < 0:
+             raise ValueError("ms must be a non-negative integer")
+         self._now_ms += ms
++        self._expire_transactions()
+         return self._now_ms
+ 
++    def _expire_transactions(self) -> None:
++        """Abort every active transaction whose deadline is at or before ``now_ms``."""
++        ordered = sorted(self._active_transactions.values(), key=lambda tx: tx.transaction_id)
++        for transaction in ordered:
++            if transaction._expired_at(self._now_ms):
++                transaction._abort("timeout")
++
+     # ------------------------------------------------------------------
+     # topics
+     # ------------------------------------------------------------------
+@@ -125,7 +164,7 @@ class Broker:
+         return len(self._require_topic(topic))
+ 
+     # ------------------------------------------------------------------
+-    # internal lookups
++    # internal lookups and validation
+     # ------------------------------------------------------------------
+ 
+     def _require_topic(self, topic: str) -> list[_Partition]:
+@@ -142,33 +181,36 @@ class Broker:
+             raise UnknownPartitionError(f"partition {partition} out of range for topic {topic}")
+         return partitions[partition]
+ 
+-    def _resolve_partition(
++    def _current_producer(self, producer_id: int) -> Producer | None:
++        """Return the current session for ``producer_id``, or ``None``."""
++        return self._producers.get(producer_id)
++
++    def _target_partition(
+         self, topic: str, key: str | bytes | None, partition: int | None
+-    ) -> int:
+-        """Resolve the target partition for an append.
++    ) -> tuple[int, bool]:
++        """Resolve the target partition without mutating the round-robin counter.
+ 
+         An explicit partition wins; otherwise a key is hashed with CRC32; a
+         record without key or partition goes to the next partition of the
+-        topic's round-robin counter.
++        topic's round-robin counter.  The returned flag tells the caller to
++        advance that counter once the append actually happens.
+         """
+         count = len(self._require_topic(topic))
+-        if key is not None and not isinstance(key, (str, bytes)):
+-            raise ValueError("key must be str, bytes or None")
+         if partition is not None:
+             self._require_partition(topic, partition)
+-            return partition
++            if key is not None and not isinstance(key, (str, bytes)):
++                raise ValueError("key must be str, bytes or None")
++            return partition, False
+         if key is not None:
+-            return zlib.crc32(_key_bytes(key)) % count
+-        return self._round_robin.get(topic, 0) % count
+-
+-    def _note_round_robin(
+-        self, topic: str, partition: int, key: str | bytes | None, explicit: int | None
+-    ) -> None:
+-        """Advance the round-robin counter after an append routed through it."""
+-        if key is not None or explicit is not None:
+-            return
++            if not isinstance(key, (str, bytes)):
++                raise ValueError("key must be str, bytes or None")
++            return zlib.crc32(_key_bytes(key)) % count, False
++        return self._round_robin.get(topic, 0) % count, True
++
++    def _advance_round_robin(self, topic: str) -> None:
++        """Advance the round-robin counter of ``topic`` after an append."""
+         count = len(self._require_topic(topic))
+-        self._round_robin[topic] = (partition + 1) % count
++        self._round_robin[topic] = (self._round_robin.get(topic, 0) + 1) % count
+ 
+     def _validate_offset(self, topic: str, partition: int, offset: int) -> _Partition:
+         """Validate a fetch/commit offset against the partition log."""
+@@ -183,6 +225,7 @@ class Broker:
+ 
+     @staticmethod
+     def _validate_headers(headers: dict[str, str] | None) -> dict[str, str]:
++        """Validate and copy optional record headers."""
+         if headers is None:
+             return {}
+         if not isinstance(headers, dict):
+@@ -194,34 +237,63 @@ class Broker:
+ 
+     @staticmethod
+     def _validate_timestamp(timestamp_ms: int | None, now_ms: int) -> int:
++        """Resolve the timestamp of a record, defaulting to the broker clock."""
+         if timestamp_ms is None:
+             return now_ms
+         if not isinstance(timestamp_ms, int) or isinstance(timestamp_ms, bool) or timestamp_ms < 0:
+             raise ValueError("timestamp_ms must be a non-negative integer or None")
+         return timestamp_ms
+ 
++    @staticmethod
++    def _validate_group(group: str) -> None:
++        """Validate a consumer-group name."""
++        if not isinstance(group, str) or not group.strip():
++            raise ValueError("group must be a non-empty string")
++
++    def _resolve_timeout(self, timeout_ms: int | None) -> int:
++        """Validate an optional transaction timeout and return the effective value."""
++        if timeout_ms is None:
++            return self.transaction_timeout_ms
++        if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0:
++            raise ValueError("timeout_ms must be a positive integer or None")
++        return timeout_ms
++
+     def _append_record(
+         self,
+         topic: str,
+         partition: int,
+         value: Any,
+         key: str | bytes | None,
+-        headers: dict[str, str] | None,
+-        timestamp_ms: int | None,
+-    ) -> ProduceResult:
+-        """Append one committed record and return its position."""
++        headers: dict[str, str],
++        timestamp_ms: int,
++        owner: Transaction | None = None,
++    ) -> int:
++        """Append one record and return its offset.
++
++        ``headers`` and ``timestamp_ms`` must already be validated.  A record
++        without an ``owner`` is committed immediately; otherwise it is pending
++        in the owner transaction and becomes that transaction's first record
++        on the partition when it is the first one appended there.
++        """
+         log = self._require_partition(topic, partition)
++        offset = log.high_watermark
+         record = Record(
+             topic=topic,
+             partition=partition,
+-            offset=log.high_watermark,
++            offset=offset,
+             value=value,
+             key=key,
+-            headers=self._validate_headers(headers),
+-            timestamp_ms=self._validate_timestamp(timestamp_ms, self._now_ms),
++            headers=headers,
++            timestamp_ms=timestamp_ms,
+         )
+-        log.records.append(record)
+-        return ProduceResult(topic=topic, partition=partition, offset=record.offset)
++        if owner is None:
++            log.append(record, "committed")
++            return offset
++        log.append(record, "pending")
++        owner._note_record(topic, partition, offset)
++        if owner.transaction_id not in log.open_transactions:
++            log.open_transactions[owner.transaction_id] = offset
++        return offset
+ 
+     # ------------------------------------------------------------------
+     # produce / fetch
+@@ -242,10 +314,64 @@ class Broker:
+         The record is immediately committed and visible to every isolation
+         level.  See ``docs/SPEC.md`` for partition resolution and validation.
+         """
+-        resolved = self._resolve_partition(topic, key, partition)
+-        result = self._append_record(topic, resolved, value, key, headers, timestamp_ms)
+-        self._note_round_robin(topic, resolved, key, partition)
+-        return result
++        target, used_round_robin = self._target_partition(topic, key, partition)
++        clean_headers = self._validate_headers(headers)
++        stamp = self._validate_timestamp(timestamp_ms, self._now_ms)
++        offset = self._append_record(topic, target, value, key, clean_headers, stamp)
++        if used_round_robin:
++            self._advance_round_robin(topic)
++        return ProduceResult(topic=topic, partition=target, offset=offset)
++
++    def _produce_for_session(
++        self,
++        producer: Producer,
++        owner: Transaction | None,
++        *,
++        topic: str,
++        value: Any,
++        key: str | bytes | None,
++        partition: int | None,
++        headers: dict[str, str] | None,
++        timestamp_ms: int | None,
++        sequence: int | None,
++    ) -> ProduceResult:
++        """Append one record for a producer session, applying idempotence rules.
++
++        ``owner`` is the active transaction when the record must become
++        pending, or ``None`` for an immediately committed append.  The caller
++        has already performed the producer fencing and transaction state checks.
++        """
++        target, used_round_robin = self._target_partition(topic, key, partition)
++        clean_headers = self._validate_headers(headers)
++        stamp = self._validate_timestamp(timestamp_ms, self._now_ms)
++        accepted_sequence: int | None = None
++        if producer.idempotent:
++            accepted_sequence, duplicate_offset = producer._plan_sequence(topic, target, sequence)
++            if duplicate_offset is not None:
++                return ProduceResult(
++                    topic=topic,
++                    partition=target,
++                    offset=duplicate_offset,
++                    sequence=accepted_sequence,
++                    duplicate=True,
++                    producer_id=producer.producer_id,
++                    epoch=producer.epoch,
++                )
++        elif sequence is not None:
++            raise ValueError("sequence is only supported for idempotent producers")
++        offset = self._append_record(topic, target, value, key, clean_headers, stamp, owner)
++        if accepted_sequence is not None:
++            producer._record_sequence(topic, target, accepted_sequence, offset)
++        if used_round_robin:
++            self._advance_round_robin(topic)
++        return ProduceResult(
++            topic=topic,
++            partition=target,
++            offset=offset,
++            sequence=accepted_sequence,
++            producer_id=producer.producer_id,
++            epoch=producer.epoch,
++        )
+ 
+     def fetch(
+         self,
+@@ -259,15 +385,14 @@ class Broker:
+     ) -> FetchResult:
+         """Read records starting at ``offset``.
+ 
+-        ``read_uncommitted`` returns every appended record in offset order.
+-        ``read_committed`` -- which must skip aborted records and never return
+-        records at or beyond the last stable offset -- is not implemented in
+-        the baseline and raises ``NotImplementedError``.
++        ``read_uncommitted`` returns every appended record in offset order,
++        including pending and aborted ones.  ``read_committed`` returns only
++        committed records below the last stable offset, skipping aborted
++        records without charging the byte budget for them.  The offset is
++        validated against the high watermark for both isolation levels.
+         """
+         if isolation_level not in ISOLATION_LEVELS:
+             raise ValueError(f"unknown isolation_level: {isolation_level!r}")
+-        if isolation_level == "read_committed":
+-            raise NotImplementedError("read_committed isolation is not implemented yet")
+         if not isinstance(max_records, int) or isinstance(max_records, bool) or max_records < 0:
+             raise ValueError("max_records must be a non-negative integer")
+         if max_bytes is not None and (
+@@ -276,33 +401,69 @@ class Broker:
+             raise ValueError("max_bytes must be a non-negative integer or None")
+         log = self._validate_offset(topic, partition, offset)
+         high = log.high_watermark
++        lso = log.last_stable_offset
++        if isolation_level == "read_uncommitted":
++            records, position = self._scan_uncommitted(log, offset, high, max_records, max_bytes)
++        else:
++            records, position = self._scan_committed(log, offset, lso, max_records, max_bytes)
++        return FetchResult(
++            records=records,
++            next_offset=position,
++            high_watermark=high,
++            last_stable_offset=lso,
++        )
++
++    @staticmethod
++    def _scan_uncommitted(
++        log: _Partition,
++        offset: int,
++        high: int,
++        max_records: int,
++        max_bytes: int | None,
++    ) -> tuple[list[Record], int]:
++        """Collect records from ``offset`` in offset order under the fetch limits."""
+         records: list[Record] = []
+         used = 0
+-        pos = offset
+-        while pos < high and len(records) < max_records:
+-            record = log.records[pos]
++        position = offset
++        while position < high and len(records) < max_records:
++            record = log.records[position]
+             size = payload_size(record.value)
+             if max_bytes is not None and records and used + size > max_bytes:
+                 break
+             records.append(record)
+             used += size
+-            pos += 1
+-        return FetchResult(
+-            records=records,
+-            next_offset=pos,
+-            high_watermark=high,
+-            last_stable_offset=high,
+-        )
++            position += 1
++        return records, position
++
++    @staticmethod
++    def _scan_committed(
++        log: _Partition,
++        offset: int,
++        lso: int,
++        max_records: int,
++        max_bytes: int | None,
++    ) -> tuple[list[Record], int]:
++        """Collect committed records below ``lso``, skipping aborted offsets."""
++        records: list[Record] = []
++        used = 0
++        position = offset
++        while position < lso and len(records) < max_records:
++            if log.state_at(position) != "committed":
++                position += 1
++                continue
++            record = log.records[position]
++            size = payload_size(record.value)
++            if max_bytes is not None and records and used + size > max_bytes:
++                break
++            records.append(record)
++            used += size
++            position += 1
++        return records, position
+ 
+     # ------------------------------------------------------------------
+     # consumer group offsets
+     # ------------------------------------------------------------------
+ 
+-    @staticmethod
+-    def _validate_group(group: str) -> None:
+-        if not isinstance(group, str) or not group.strip():
+-            raise ValueError("group must be a non-empty string")
+-
+     def commit_offset(self, group: str, topic: str, partition: int, offset: int) -> None:
+         """Atomically record ``offset`` as the next offset for ``group``.
+ 
+@@ -320,17 +481,16 @@ class Broker:
+         return self._offsets.get((group, topic, partition))
+ 
+     # ------------------------------------------------------------------
+-    # transactional messaging (to be implemented)
++    # transactional messaging
+     # ------------------------------------------------------------------
+ 
+     def last_stable_offset(self, topic: str, partition: int) -> int:
+         """Return the first offset that read-committed consumers may not read.
+ 
+-        In the baseline there are no transactions, so this equals the high
+-        watermark.  With open transactions it must be the smallest first
+-        offset of any open transaction on the partition.
++        The value is the smallest first offset among active transactions that
++        have appended to the partition, or the high watermark when none has.
+         """
+-        return self._require_partition(topic, partition).high_watermark
++        return self._require_partition(topic, partition).last_stable_offset
+ 
+     def high_watermark(self, topic: str, partition: int) -> int:
+         """Return the next offset that will be assigned on the partition."""
+@@ -342,10 +502,108 @@ class Broker:
+         transactional: bool | None = None,
+         idempotent: bool | None = None,
+         producer_id: int | None = None,
+-    ) -> Any:
+-        """Create a producer session (see ``docs/SPEC.md``).
+-
+-        Not implemented in the baseline: idempotent producers, transactions and
+-        producer epoch fencing are the feature to build.
++    ) -> Producer:
++        """Create a new producer session or resume an existing producer id.
++
++        With ``producer_id=None`` a fresh session is allocated: the next id
++        starting at 1 and epoch 0.  ``transactional`` defaults to ``False`` and
++        ``idempotent`` defaults to the resolved ``transactional`` value; a
++        transactional producer must be idempotent.  Resuming an existing
++        ``producer_id`` bumps its epoch, fences the previous session (aborting
++        any transaction it still has open) and requires explicit flags to match
++        the original session.
+         """
+-        raise NotImplementedError("producer sessions are not implemented yet")
++        if producer_id is None:
++            return self._create_new_producer(transactional, idempotent)
++        return self._resume_producer(producer_id, transactional, idempotent)
++
++    def _create_new_producer(
++        self, transactional: bool | None, idempotent: bool | None
++    ) -> Producer:
++        """Allocate a fresh producer id and an epoch-0 session."""
++        if transactional is not None and not isinstance(transactional, bool):
++            raise ValueError("transactional must be a bool or None")
++        if idempotent is not None and not isinstance(idempotent, bool):
++            raise ValueError("idempotent must be a bool or None")
++        is_transactional = transactional is True
++        is_idempotent = is_transactional if idempotent is None else idempotent
++        if is_transactional and not is_idempotent:
++            raise ValueError("transactional producers must be idempotent")
++        producer_id = self._next_producer_id
++        self._next_producer_id += 1
++        producer = Producer(
++            broker=self,
++            producer_id=producer_id,
++            epoch=0,
++            transactional=is_transactional,
++            idempotent=is_idempotent,
++        )
++        self._producers[producer_id] = producer
++        return producer
++
++    def _resume_producer(
++        self, producer_id: int, transactional: bool | None, idempotent: bool | None
++    ) -> Producer:
++        """Bump a producer's epoch, fence its previous session and return the new one."""
++        if not isinstance(producer_id, int) or isinstance(producer_id, bool):
++            raise ValueError("producer_id must be an integer or None")
++        current = self._producers.get(producer_id)
++        if current is None:
++            raise UnknownProducerError(f"unknown producer: {producer_id}")
++        if transactional is not None:
++            if not isinstance(transactional, bool):
++                raise ValueError("transactional must be a bool or None")
++            if transactional != current.transactional:
++                raise ValueError("transactional flag does not match the original session")
++        if idempotent is not None:
++            if not isinstance(idempotent, bool):
++                raise ValueError("idempotent must be a bool or None")
++            if idempotent != current.idempotent:
++                raise ValueError("idempotent flag does not match the original session")
++        producer = Producer(
++            broker=self,
++            producer_id=producer_id,
++            epoch=current.epoch + 1,
++            transactional=current.transactional,
++            idempotent=current.idempotent,
++        )
++        self._producers[producer_id] = producer
++        current._fence()
++        return producer
++
++    def _begin_transaction(self, producer: Producer, timeout_ms: int) -> Transaction:
++        """Create and register an active transaction for ``producer``."""
++        transaction_id = self._next_transaction_id
++        self._next_transaction_id += 1
++        transaction = Transaction(
++            broker=self,
++            producer=producer,
++            transaction_id=transaction_id,
++            timeout_ms=timeout_ms,
++        )
++        producer._active_tx = transaction
++        self._active_transactions[transaction_id] = transaction
++        return transaction
++
++    def _commit_transaction(self, transaction: Transaction) -> None:
++        """Commit a transaction: expose its records and apply its staged offsets."""
++        self._settle_records(transaction, "committed")
++        for (group, topic, partition), offset in transaction._staged_offsets.items():
++            self._offsets[(group, topic, partition)] = offset
++        self._active_transactions.pop(transaction.transaction_id, None)
++        transaction._mark_closed(TransactionState.COMMITTED, None)
++
++    def _abort_transaction(self, transaction: Transaction, reason: str) -> None:
++        """Abort a transaction: hide its records and discard its staged offsets."""
++        if transaction.state is not TransactionState.ACTIVE:
++            return
++        self._settle_records(transaction, "aborted")
++        self._active_transactions.pop(transaction.transaction_id, None)
++        transaction._mark_closed(TransactionState.ABORTED, reason)
++
++    def _settle_records(self, transaction: Transaction, state: str) -> None:
++        """Set the final visibility state of pending records and release markers."""
++        for topic, partition, offset in transaction._pending:
++            log = self._require_partition(topic, partition)
++            log.set_state(offset, state)
++            log.open_transactions.pop(transaction.transaction_id, None)
+diff --git a/sluice/transaction.py b/sluice/transaction.py
+index 2e406e6..2b6686e 100644
+--- a/sluice/transaction.py
++++ b/sluice/transaction.py
+@@ -1,23 +1,41 @@
+-"""Producer sessions and transactions for Sluice (feature skeleton).
++"""Producer sessions and transactions for Sluice.
+ 
+-The classes below define the public API that ``docs/SPEC.md`` requires.  Every
+-method raises ``NotImplementedError`` in the baseline; implementing them is the
+-task.  You may split the implementation across new modules under ``sluice/``
+-as long as the public names exported from ``sluice`` keep their signatures and
+-behaviour.
++``Producer`` tracks per-partition sequence numbers for idempotent appends and
++owns at most one active ``Transaction``.  ``Transaction`` buffers pending
++records and staged consumer-group offsets; ``commit()`` applies them atomically
++through the broker while ``abort()``, timeouts and epoch fencing discard them.
+ """
+ 
+ from __future__ import annotations
+ 
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+ 
++from .errors import (
++    InvalidTransactionStateError,
++    OutOfOrderSequenceError,
++    ProducerFencedError,
++    TransactionError,
++    TransactionTimeoutError,
++)
+ from .model import ProduceResult, TransactionState
+ 
++if TYPE_CHECKING:
++    from .broker import Broker
++
+ #: Number of most recent accepted sequences that an idempotent producer may
+ #: replay as duplicates.  Fixed by the specification.
+ DEDUP_WINDOW = 5
+ 
+ 
++class _SequenceState:
++    """Next expected sequence and recent accepted offsets for one partition."""
++
++    def __init__(self) -> None:
++        """Initialise an empty sequence tracker."""
++        self.expected: int = 0
++        self.recent: dict[int, int] = {}
++
++
+ class Transaction:
+     """A single producer transaction.
+ 
+@@ -30,8 +48,22 @@ class Transaction:
+     transaction_id: int
+     state: TransactionState
+ 
+-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+-        raise NotImplementedError("transactions are not implemented yet")
++    def __init__(
++        self,
++        broker: Broker,
++        producer: Producer,
++        transaction_id: int,
++        timeout_ms: int,
++    ) -> None:
++        """Create an active transaction; use ``Producer.begin_transaction``."""
++        self._broker = broker
++        self._producer = producer
++        self._deadline = broker.now_ms + timeout_ms
++        self._pending: list[tuple[str, int, int]] = []
++        self._staged_offsets: dict[tuple[str, str, int], int] = {}
++        self._abort_reason: str | None = None
++        self.transaction_id = transaction_id
++        self.state = TransactionState.ACTIVE
+ 
+     def produce(
+         self,
+@@ -44,20 +76,115 @@ class Transaction:
+         timestamp_ms: int | None = None,
+         sequence: int | None = None,
+     ) -> ProduceResult:
+-        """Append a pending record to this transaction."""
+-        raise NotImplementedError("transactions are not implemented yet")
++        """Append a pending record to this transaction.
++
++        The record consumes an offset and advances the high watermark at once
++        but stays hidden from ``read_committed`` fetches until ``commit()``.
++        Validation and idempotence handling match ``Broker.produce`` and the
++        producer sequence rules.
++        """
++        self._ensure_writable()
++        return self._broker._produce_for_session(
++            self._producer,
++            self,
++            topic=topic,
++            value=value,
++            key=key,
++            partition=partition,
++            headers=headers,
++            timestamp_ms=timestamp_ms,
++            sequence=sequence,
++        )
+ 
+     def send_offsets(self, group: str, topic: str, partition: int, offset: int) -> None:
+-        """Stage a consumer-group offset commit to be applied on ``commit()``."""
+-        raise NotImplementedError("transactions are not implemented yet")
++        """Stage a consumer-group offset commit to be applied on ``commit()``.
++
++        Validation matches ``Broker.commit_offset`` at call time.  Staging the
++        same ``(group, topic, partition)`` again replaces the earlier value and
++        staged offsets stay invisible to ``fetch_committed`` until commit.
++        """
++        self._ensure_writable()
++        self._broker._validate_group(group)
++        self._broker._validate_offset(topic, partition, offset)
++        self._staged_offsets[(group, topic, partition)] = offset
+ 
+     def commit(self) -> None:
+-        """Commit every pending record and staged offset of this transaction."""
+-        raise NotImplementedError("transactions are not implemented yet")
++        """Commit every pending record and staged offset of this transaction.
++
++        Pending records become visible to ``read_committed`` and staged offsets
++        become effective together.  A transaction aborted by timeout raises
++        ``TransactionTimeoutError``; one on a fenced producer raises
++        ``ProducerFencedError``; an already committed or explicitly aborted
++        transaction raises ``InvalidTransactionStateError``.
++        """
++        self._ensure_writable()
++        self._broker._commit_transaction(self)
+ 
+     def abort(self) -> None:
+-        """Abort this transaction; idempotent once the transaction is aborted."""
+-        raise NotImplementedError("transactions are not implemented yet")
++        """Abort this transaction; idempotent once the transaction is aborted.
++
++        Pending records become hidden from ``read_committed`` and staged
++        offsets are discarded.  Aborting a committed transaction raises
++        ``InvalidTransactionStateError``.
++        """
++        if self.state is TransactionState.ABORTED:
++            return
++        if self.state is TransactionState.COMMITTED:
++            raise InvalidTransactionStateError(
++                f"transaction {self.transaction_id} is committed"
++            )
++        if not self._producer._is_current():
++            self._abort("fenced")
++            return
++        self._abort("explicit")
++
++    def _ensure_writable(self) -> None:
++        """Raise if this transaction cannot be written to or committed right now.
++
++        Fencing is detected first, then the recorded terminal state, then an
++        overdue deadline (which aborts the transaction with reason "timeout").
++        """
++        if not self._producer._is_current():
++            if self.state is TransactionState.ACTIVE:
++                self._abort("fenced")
++            raise ProducerFencedError(f"producer {self._producer.producer_id} is fenced")
++        self._raise_finished_state()
++        if self._expired_at(self._broker.now_ms):
++            self._abort("timeout")
++            raise TransactionTimeoutError(f"transaction {self.transaction_id} timed out")
++
++    def _raise_finished_state(self) -> None:
++        """Raise the error recorded for a finished transaction, if it finished."""
++        if self.state is TransactionState.COMMITTED:
++            raise InvalidTransactionStateError(f"transaction {self.transaction_id} is committed")
++        if self.state is not TransactionState.ABORTED:
++            return
++        if self._abort_reason == "timeout":
++            raise TransactionTimeoutError(f"transaction {self.transaction_id} timed out")
++        if self._abort_reason == "fenced":
++            raise ProducerFencedError(f"transaction {self.transaction_id} was fenced")
++        raise InvalidTransactionStateError(f"transaction {self.transaction_id} was aborted")
++
++    def _expired_at(self, now_ms: int) -> bool:
++        """Return whether this transaction's deadline has been reached."""
++        return self._deadline <= now_ms
++
++    def _note_record(self, topic: str, partition: int, offset: int) -> None:
++        """Remember a pending record appended by this transaction."""
++        self._pending.append((topic, partition, offset))
++
++    def _abort(self, reason: str) -> None:
++        """Abort this transaction if it is still active."""
++        if self.state is TransactionState.ACTIVE:
++            self._broker._abort_transaction(self, reason)
++
++    def _mark_closed(self, state: TransactionState, reason: str | None) -> None:
++        """Record the terminal state, drop buffered entries and release the producer."""
++        self._pending.clear()
++        self._staged_offsets.clear()
++        self.state = state
++        self._abort_reason = reason
++        self._producer._release_transaction(self)
+ 
+ 
+ class Producer:
+@@ -74,8 +201,23 @@ class Producer:
+     transactional: bool
+     idempotent: bool
+ 
+-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+-        raise NotImplementedError("producer sessions are not implemented yet")
++    def __init__(
++        self,
++        broker: Broker,
++        producer_id: int,
++        epoch: int,
++        *,
++        transactional: bool,
++        idempotent: bool,
++    ) -> None:
++        """Bind a producer session to a broker; use ``Broker.create_producer``."""
++        self._broker = broker
++        self.producer_id = producer_id
++        self.epoch = epoch
++        self.transactional = transactional
++        self.idempotent = idempotent
++        self._active_tx: Transaction | None = None
++        self._sequences: dict[tuple[str, int], _SequenceState] = {}
+ 
+     def produce(
+         self,
+@@ -88,13 +230,141 @@ class Producer:
+         timestamp_ms: int | None = None,
+         sequence: int | None = None,
+     ) -> ProduceResult:
+-        """Append one committed record outside a transaction."""
+-        raise NotImplementedError("producer sessions are not implemented yet")
++        """Append one record on behalf of this producer session.
++
++        A non-transactional producer appends an immediately committed record
++        (applying the idempotence rules when ``idempotent`` is true).  A
++        transactional producer appends inside its currently active transaction
++        and raises ``InvalidTransactionStateError`` when no transaction is
++        open.  A fenced session raises ``ProducerFencedError``.
++        """
++        self._ensure_current()
++        if not self.transactional:
++            return self._broker._produce_for_session(
++                self,
++                None,
++                topic=topic,
++                value=value,
++                key=key,
++                partition=partition,
++                headers=headers,
++                timestamp_ms=timestamp_ms,
++                sequence=sequence,
++            )
++        transaction = self._active_tx
++        if transaction is None:
++            raise InvalidTransactionStateError(
++                f"producer {self.producer_id} has no active transaction"
++            )
++        return transaction.produce(
++            topic,
++            value,
++            key=key,
++            partition=partition,
++            headers=headers,
++            timestamp_ms=timestamp_ms,
++            sequence=sequence,
++        )
+ 
+     def begin_transaction(self, *, timeout_ms: int | None = None) -> Transaction:
+-        """Open a transaction for this transactional producer."""
+-        raise NotImplementedError("transactions are not implemented yet")
++        """Open a transaction for this transactional producer.
++
++        ``timeout_ms`` defaults to the broker's ``transaction_timeout_ms`` and
++        must otherwise be a positive integer.  Only one transaction may be
++        active per producer.  A fenced session raises ``ProducerFencedError``
++        and a non-transactional producer raises ``TransactionError``.
++        """
++        self._ensure_current()
++        if not self.transactional:
++            raise TransactionError("producer is not transactional")
++        if self._active_tx is not None:
++            raise InvalidTransactionStateError(
++                f"producer {self.producer_id} already has an active transaction"
++            )
++        timeout = self._broker._resolve_timeout(timeout_ms)
++        return self._broker._begin_transaction(self, timeout)
+ 
+     def next_sequence(self, topic: str, partition: int) -> int:
+-        """Return the next expected sequence for an idempotent producer."""
+-        raise NotImplementedError("producer sessions are not implemented yet")
++        """Return the next expected sequence for ``(topic, partition)``.
++
++        Only idempotent producers track sequences.  The call never appends a
++        record or consumes a sequence.  A non-idempotent producer raises
++        ``ValueError`` and a fenced session raises ``ProducerFencedError``.
++        """
++        self._ensure_current()
++        if not self.idempotent:
++            raise ValueError("next_sequence requires an idempotent producer")
++        self._broker._require_partition(topic, partition)
++        state = self._sequences.get((topic, partition))
++        return 0 if state is None else state.expected
++
++    def _is_current(self) -> bool:
++        """Return whether this session is still the current epoch of its producer."""
++        return self._broker._current_producer(self.producer_id) is self
++
++    def _ensure_current(self) -> None:
++        """Raise ``ProducerFencedError`` when this session has been superseded."""
++        if not self._is_current():
++            raise ProducerFencedError(f"producer {self.producer_id} epoch {self.epoch} is fenced")
++
++    def _fence(self) -> None:
++        """Abort any transaction still owned by this session after a takeover."""
++        transaction = self._active_tx
++        if transaction is not None:
++            transaction._abort("fenced")
++
++    def _release_transaction(self, transaction: Transaction) -> None:
++        """Forget ``transaction`` as this session's active transaction if it is."""
++        if self._active_tx is transaction:
++            self._active_tx = None
++
++    def _state_for(self, topic: str, partition: int) -> _SequenceState:
++        """Return the sequence state for a partition, creating it on first use."""
++        key = (topic, partition)
++        state = self._sequences.get(key)
++        if state is None:
++            state = _SequenceState()
++            self._sequences[key] = state
++        return state
++
++    def _plan_sequence(
++        self, topic: str, partition: int, sequence: int | None
++    ) -> tuple[int, int | None]:
++        """Resolve a sequence for a prospective append.
++
++        Returns ``(sequence, duplicate_offset)``.  ``duplicate_offset`` is the
++        original offset when the call is a replay and ``None`` when a new record
++        must be appended.  Raises ``ValueError`` for an invalid sequence and
++        ``OutOfOrderSequenceError`` for a gap or a stale sequence.
++        """
++        if sequence is not None and (
++            not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0
++        ):
++            raise ValueError("sequence must be a non-negative integer or None")
++        state = self._sequences.get((topic, partition))
++        expected = 0 if state is None else state.expected
++        if sequence is None:
++            return expected, None
++        if sequence == expected:
++            return sequence, None
++        if sequence < expected and state is not None:
++            original = state.recent.get(sequence)
++            if original is not None:
++                return sequence, original
++        raise OutOfOrderSequenceError(
++            f"sequence {sequence} for {topic}[{partition}] is not the next expected "
++            f"sequence {expected} and is not a recent duplicate"
++        )
++
++    def _record_sequence(self, topic: str, partition: int, sequence: int, offset: int) -> None:
++        """Advance the expected sequence and remember the accepted offset."""
++        state = self._state_for(topic, partition)
++        state.expected = sequence + 1
++        state.recent[sequence] = offset
++        cutoff = state.expected - DEDUP_WINDOW
++        if cutoff > 0:
++            state.recent = {
++                accepted: position
++                for accepted, position in state.recent.items()
++                if accepted >= cutoff
++            }
+diff --git a/tests/test_transactions.py b/tests/test_transactions.py
+new file mode 100644
+index 0000000..0ee6271
+--- /dev/null
++++ b/tests/test_transactions.py
+@@ -0,0 +1,1040 @@
++"""Black-box tests for Sluice transactional messaging (docs/SPEC.md section 3).
++
++The tests import only names exported from ``sluice`` so that they can be run
++against any conforming implementation.  They cover producer sessions and
++fencing, idempotent sequences and duplicate replay, transactions and staged
++offsets, last-stable-offset visibility, timeouts and error precedence.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from sluice import (
++    DEDUP_WINDOW,
++    Broker,
++    InvalidTransactionStateError,
++    OffsetOutOfRangeError,
++    OutOfOrderSequenceError,
++    Producer,
++    ProducerFencedError,
++    SluiceError,
++    Transaction,
++    TransactionError,
++    TransactionState,
++    TransactionTimeoutError,
++    UnknownPartitionError,
++    UnknownProducerError,
++    UnknownTopicError,
++)
++
++
++@pytest.fixture()
++def broker() -> Broker:
++    """Return a broker with a two-partition topic ``t`` and one-partition ``single``."""
++    instance = Broker()
++    instance.create_topic("t", partitions=2)
++    instance.create_topic("single")
++    return instance
++
++
++# ---------------------------------------------------------------------------
++# public API shape, producer sessions and flags
++# ---------------------------------------------------------------------------
++
++
++def test_public_api_shape_and_error_hierarchy(broker: Broker) -> None:
++    assert DEDUP_WINDOW == 5
++    assert issubclass(SluiceError, Exception)
++    for error in (
++        TransactionError,
++        InvalidTransactionStateError,
++        TransactionTimeoutError,
++        ProducerFencedError,
++        OutOfOrderSequenceError,
++        UnknownProducerError,
++        UnknownTopicError,
++        UnknownPartitionError,
++        OffsetOutOfRangeError,
++    ):
++        assert issubclass(error, SluiceError)
++    assert issubclass(InvalidTransactionStateError, TransactionError)
++    assert issubclass(TransactionTimeoutError, TransactionError)
++
++    plain = broker.create_producer()
++    assert isinstance(plain, Producer)
++    assert (plain.producer_id, plain.epoch) == (1, 0)
++    assert (plain.transactional, plain.idempotent) == (False, False)
++
++    transactional = broker.create_producer(transactional=True)
++    assert isinstance(transactional, Producer)
++    assert (transactional.producer_id, transactional.epoch) == (2, 0)
++    assert (transactional.transactional, transactional.idempotent) == (True, True)
++    tx = transactional.begin_transaction()
++    assert isinstance(tx, Transaction)
++    assert tx.transaction_id == 1
++    assert tx.state == "active"
++    assert tx.state == TransactionState.ACTIVE
++
++
++def test_producer_flag_defaults_and_validation(broker: Broker) -> None:
++    idempotent = broker.create_producer(idempotent=True)
++    assert (idempotent.transactional, idempotent.idempotent) == (False, True)
++
++    explicit = broker.create_producer(transactional=False, idempotent=True)
++    assert (explicit.transactional, explicit.idempotent) == (False, True)
++
++    with pytest.raises(ValueError):
++        broker.create_producer(transactional=True, idempotent=False)
++    for bad in (1, 0, "yes", [], object()):
++        with pytest.raises(ValueError):
++            broker.create_producer(transactional=bad)  # type: ignore[arg-type]
++        with pytest.raises(ValueError):
++            broker.create_producer(idempotent=bad)  # type: ignore[arg-type]
++
++    # A rejected creation must not consume the next producer id.
++    fresh = broker.create_producer()
++    assert fresh.producer_id == 3
++
++
++def test_resume_inherits_flags_bumps_epoch_and_validates(broker: Broker) -> None:
++    original = broker.create_producer(transactional=True)
++    resumed = broker.create_producer(producer_id=original.producer_id)
++    assert resumed.producer_id == original.producer_id
++    assert resumed.epoch == 1
++    assert (resumed.transactional, resumed.idempotent) == (True, True)
++
++    again = broker.create_producer(
++        producer_id=original.producer_id, transactional=True, idempotent=True
++    )
++    assert again.epoch == 2
++    assert original.epoch == 0
++
++    with pytest.raises(ValueError):
++        broker.create_producer(producer_id=original.producer_id, transactional=False)
++    with pytest.raises(ValueError):
++        broker.create_producer(producer_id=original.producer_id, idempotent=False)
++    with pytest.raises(ValueError):
++        broker.create_producer(
++            producer_id=original.producer_id,
++            transactional=1,  # type: ignore[arg-type]
++        )
++    with pytest.raises(ValueError):
++        broker.create_producer(producer_id=True)  # type: ignore[arg-type]
++    with pytest.raises(UnknownProducerError):
++        broker.create_producer(producer_id=99)
++    with pytest.raises(UnknownProducerError):
++        broker.create_producer(producer_id=0)
++
++    # Mismatched or unknown resumes must not fence the current session.
++    transaction = again.begin_transaction()
++    transaction.produce("single", "still-current")
++    transaction.commit()
++    assert broker.fetch("single", 0, 0).records[0].value == "still-current"
++
++    plain = broker.create_producer()
++    with pytest.raises(ValueError):
++        broker.create_producer(producer_id=plain.producer_id, transactional=True)
++    with pytest.raises(ValueError):
++        broker.create_producer(producer_id=plain.producer_id, idempotent=True)
++    plain.produce("single", "still-plain")
++    assert broker.fetch("single", 0, 1).records[0].value == "still-plain"
++
++
++# ---------------------------------------------------------------------------
++# idempotent sequences and duplicate replay
++# ---------------------------------------------------------------------------
++
++
++def test_idempotent_produce_and_duplicate_replay(broker: Broker) -> None:
++    producer = broker.create_producer(idempotent=True)
++    assert producer.next_sequence("single", 0) == 0
++
++    first = producer.produce("single", "a")
++    assert (first.topic, first.partition, first.offset) == ("single", 0, 0)
++    assert (first.sequence, first.duplicate) == (0, False)
++    assert (first.producer_id, first.epoch) == (producer.producer_id, 0)
++
++    second = producer.produce("single", "b", sequence=1)
++    assert (second.offset, second.sequence, second.duplicate) == (1, 1, False)
++    assert producer.next_sequence("single", 0) == 2
++
++    replay = producer.produce("single", "DIFFERENT-PAYLOAD", sequence=1)
++    assert replay.duplicate is True
++    assert (replay.topic, replay.partition, replay.offset) == ("single", 0, 1)
++    assert replay.sequence == 1
++    assert (replay.producer_id, replay.epoch) == (producer.producer_id, 0)
++    assert producer.next_sequence("single", 0) == 2
++    assert broker.high_watermark("single", 0) == 2
++
++    replay_zero = producer.produce("single", "x", sequence=0)
++    assert (replay_zero.offset, replay_zero.sequence, replay_zero.duplicate) == (0, 0, True)
++    assert broker.high_watermark("single", 0) == 2
++
++    third = producer.produce("single", "c")
++    assert (third.offset, third.sequence, third.duplicate) == (2, 2, False)
++    page = broker.fetch("single", 0, 0)
++    assert [record.value for record in page.records] == ["a", "b", "c"]
++
++
++def test_sequence_window_gaps_and_stale_sequences(broker: Broker) -> None:
++    producer = broker.create_producer(idempotent=True)
++    for index in range(DEDUP_WINDOW + 1):
++        result = producer.produce("single", f"m{index}", sequence=index)
++        assert (result.offset, result.sequence, result.duplicate) == (index, index, False)
++    expected = DEDUP_WINDOW + 1
++    assert producer.next_sequence("single", 0) == expected
++    assert broker.high_watermark("single", 0) == expected
++
++    boundary = producer.produce("single", "dup", sequence=expected - DEDUP_WINDOW)
++    assert (boundary.duplicate, boundary.offset) == (True, expected - DEDUP_WINDOW)
++    assert broker.high_watermark("single", 0) == expected
++
++    with pytest.raises(OutOfOrderSequenceError):
++        producer.produce("single", "stale", sequence=expected - DEDUP_WINDOW - 1)
++    with pytest.raises(OutOfOrderSequenceError):
++        producer.produce("single", "gap", sequence=expected + 2)
++    assert broker.high_watermark("single", 0) == expected
++    assert producer.next_sequence("single", 0) == expected
++
++    # Out-of-order calls change no state: the next sequence still appends.
++    result = producer.produce("single", "next")
++    assert (result.offset, result.sequence, result.duplicate) == (expected, expected, False)
++
++    # A fresh producer's first explicit sequence must be 0, not a gap.
++    other = broker.create_producer(idempotent=True)
++    with pytest.raises(OutOfOrderSequenceError):
++        other.produce("single", "gap", sequence=1)
++    assert other.produce("single", "zero").sequence == 0
++
++
++def test_sequence_validation_and_non_idempotent_producers(broker: Broker) -> None:
++    producer = broker.create_producer(idempotent=True)
++    for bad in (-1, True, False, "0", 1.5):
++        with pytest.raises(ValueError):
++            producer.produce("single", "v", sequence=bad)  # type: ignore[arg-type]
++    assert broker.high_watermark("single", 0) == 0
++    assert producer.next_sequence("single", 0) == 0
++
++    with pytest.raises(UnknownTopicError):
++        producer.next_sequence("missing", 0)
++    with pytest.raises(UnknownPartitionError):
++        producer.next_sequence("single", 5)
++    with pytest.raises(UnknownPartitionError):
++        producer.next_sequence("single", True)  # type: ignore[arg-type]
++
++    plain = broker.create_producer()
++    with pytest.raises(ValueError):
++        plain.produce("single", "v", sequence=0)
++    assert broker.high_watermark("single", 0) == 0
++    result = plain.produce("single", "hello")
++    assert (result.offset, result.sequence, result.duplicate) == (0, None, False)
++    assert (result.producer_id, result.epoch) == (plain.producer_id, 0)
++    with pytest.raises(ValueError):
++        plain.next_sequence("single", 0)
++    with pytest.raises(TransactionError):
++        plain.begin_transaction()
++
++
++def test_sequence_state_is_scoped_per_partition_topic_and_producer(broker: Broker) -> None:
++    producer = broker.create_producer(idempotent=True)
++    p0 = producer.produce("t", "p0", partition=0)
++    p1 = producer.produce("t", "p1", partition=1)
++    assert (p0.offset, p0.sequence) == (0, 0)
++    assert (p1.offset, p1.sequence) == (0, 0)
++    assert producer.next_sequence("t", 0) == 1
++    assert producer.next_sequence("t", 1) == 1
++
++    other_topic = producer.produce("single", "s0")
++    assert (other_topic.offset, other_topic.sequence) == (0, 0)
++
++    duplicate = producer.produce("t", "again", partition=0, sequence=0)
++    assert (duplicate.partition, duplicate.offset, duplicate.duplicate) == (0, 0, True)
++
++    other_producer = broker.create_producer(idempotent=True)
++    fresh = other_producer.produce("t", "other", partition=0)
++    assert (fresh.offset, fresh.sequence, fresh.duplicate) == (1, 0, False)
++    assert other_producer.next_sequence("t", 0) == 1
++    assert producer.next_sequence("t", 0) == 1
++
++
++# ---------------------------------------------------------------------------
++# transactions: pending records, commit and abort
++# ---------------------------------------------------------------------------
++
++
++def test_transaction_pending_commit_and_visibility(broker: Broker) -> None:
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    assert (tx.transaction_id, tx.state) == (1, "active")
++
++    pending = tx.produce("single", "p1")
++    assert (pending.topic, pending.partition, pending.offset) == ("single", 0, 0)
++    assert (pending.sequence, pending.duplicate) == (0, False)
++    assert (pending.producer_id, pending.epoch) == (producer.producer_id, 0)
++
++    assert broker.high_watermark("single", 0) == 1
++    assert broker.last_stable_offset("single", 0) == 0
++
++    uncommitted = broker.fetch("single", 0, 0, isolation_level="read_uncommitted")
++    assert [record.value for record in uncommitted.records] == ["p1"]
++    assert (uncommitted.next_offset, uncommitted.last_stable_offset) == (1, 0)
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert committed.records == []
++    assert (committed.next_offset, committed.last_stable_offset) == (0, 0)
++
++    with pytest.raises(InvalidTransactionStateError):
++        producer.begin_transaction()
++
++    tx.commit()
++    assert tx.state == TransactionState.COMMITTED
++    assert broker.last_stable_offset("single", 0) == 1
++    page = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in page.records] == ["p1"]
++    assert (page.next_offset, page.last_stable_offset) == (1, 1)
++
++    with pytest.raises(InvalidTransactionStateError):
++        tx.produce("single", "late")
++    with pytest.raises(InvalidTransactionStateError):
++        tx.send_offsets("group", "single", 0, 1)
++    with pytest.raises(InvalidTransactionStateError):
++        tx.commit()
++    with pytest.raises(InvalidTransactionStateError):
++        tx.abort()
++
++    second = producer.begin_transaction()
++    assert second.transaction_id == 2
++    second.produce("single", "p2")
++    second.abort()
++    assert second.state == TransactionState.ABORTED
++
++
++def test_transactional_producer_produce_requires_active_transaction(broker: Broker) -> None:
++    producer = broker.create_producer(transactional=True)
++    with pytest.raises(InvalidTransactionStateError):
++        producer.produce("single", "outside")
++    assert broker.high_watermark("single", 0) == 0
++
++    tx = producer.begin_transaction()
++    result = producer.produce("single", "inside")
++    assert (result.offset, result.sequence) == (0, 0)
++    assert broker.last_stable_offset("single", 0) == 0
++    assert broker.fetch("single", 0, 0, isolation_level="read_committed").records == []
++    tx.commit()
++    assert [record.value for record in broker.fetch("single", 0, 0).records] == ["inside"]
++
++    with pytest.raises(InvalidTransactionStateError):
++        producer.produce("single", "again")
++    other = producer.begin_transaction()
++    other.abort()
++    with pytest.raises(InvalidTransactionStateError):
++        producer.produce("single", "after-abort")
++
++
++def test_transaction_abort_hides_records_and_is_idempotent(broker: Broker) -> None:
++    broker.produce("single", "base")
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    tx.produce("single", "a")
++    tx.produce("single", "b")
++    assert broker.high_watermark("single", 0) == 3
++    assert broker.last_stable_offset("single", 0) == 1
++
++    assert tx.abort() is None
++    assert tx.state == TransactionState.ABORTED
++    assert broker.high_watermark("single", 0) == 3
++    assert broker.last_stable_offset("single", 0) == 3
++    assert tx.abort() is None
++
++    raw = broker.fetch("single", 0, 0, isolation_level="read_uncommitted")
++    assert [record.value for record in raw.records] == ["base", "a", "b"]
++    assert (raw.next_offset, raw.last_stable_offset) == (3, 3)
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed.records] == ["base"]
++    assert (committed.next_offset, committed.last_stable_offset) == (3, 3)
++
++    with pytest.raises(InvalidTransactionStateError):
++        tx.produce("single", "late")
++    with pytest.raises(InvalidTransactionStateError):
++        tx.send_offsets("g", "single", 0, 3)
++    with pytest.raises(InvalidTransactionStateError):
++        tx.commit()
++
++    replacement = producer.begin_transaction()
++    replacement.produce("single", "c")
++    replacement.commit()
++    committed_after = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed_after.records] == ["base", "c"]
++    assert committed_after.next_offset == 4
++
++
++def test_transaction_sequences_duplicates_and_aborted_originals(broker: Broker) -> None:
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    first = tx.produce("single", "a")
++    assert (first.offset, first.sequence) == (0, 0)
++
++    with pytest.raises(OutOfOrderSequenceError):
++        tx.produce("single", "gap", sequence=5)
++    assert tx.state == TransactionState.ACTIVE
++    assert producer.next_sequence("single", 0) == 1
++
++    replay = tx.produce("single", "a-replay", sequence=0)
++    assert (replay.offset, replay.sequence, replay.duplicate) == (0, 0, True)
++    assert broker.high_watermark("single", 0) == 1
++
++    second = tx.produce("single", "b")
++    assert (second.offset, second.sequence) == (1, 1)
++    tx.commit()
++    assert [record.value for record in broker.fetch("single", 0, 0).records] == ["a", "b"]
++
++    doomed = producer.begin_transaction()
++    doomed_record = doomed.produce("single", "c")
++    assert (doomed_record.offset, doomed_record.sequence) == (2, 2)
++    doomed.abort()
++    assert producer.next_sequence("single", 0) == 3
++
++    third = producer.begin_transaction()
++    replay_aborted = third.produce("single", "c-replay", sequence=2)
++    assert (replay_aborted.offset, replay_aborted.sequence, replay_aborted.duplicate) == (
++        2,
++        2,
++        True,
++    )
++    assert broker.high_watermark("single", 0) == 3
++
++    final = third.produce("single", "d")
++    assert (final.offset, final.sequence) == (3, 3)
++    third.commit()
++
++    raw = broker.fetch("single", 0, 0, isolation_level="read_uncommitted")
++    assert [record.value for record in raw.records] == ["a", "b", "c", "d"]
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed.records] == ["a", "b", "d"]
++    assert (committed.next_offset, committed.last_stable_offset) == (4, 4)
++
++
++# ---------------------------------------------------------------------------
++# staged consumer-group offsets
++# ---------------------------------------------------------------------------
++
++
++def test_send_offsets_staged_until_commit_and_last_call_wins(broker: Broker) -> None:
++    for index in range(3):
++        broker.produce("single", f"m{index}")
++    producer = broker.create_producer(transactional=True)
++
++    tx = producer.begin_transaction()
++    tx.send_offsets("g", "single", 0, 2)
++    assert broker.fetch_committed("g", "single", 0) is None
++    tx.send_offsets("g", "single", 0, 1)
++    tx.send_offsets("g2", "single", 0, 2)
++    assert broker.fetch_committed("g", "single", 0) is None
++    assert broker.fetch_committed("g2", "single", 0) is None
++    tx.commit()
++    assert broker.fetch_committed("g", "single", 0) == 1
++    assert broker.fetch_committed("g2", "single", 0) == 2
++
++    aborted = producer.begin_transaction()
++    aborted.send_offsets("g", "single", 0, 0)
++    aborted.abort()
++    assert broker.fetch_committed("g", "single", 0) == 1
++
++    # Staging with pending records sees the already-advanced high watermark.
++    combined = producer.begin_transaction()
++    combined.produce("single", "m3")
++    combined.produce("single", "m4")
++    combined.send_offsets("g", "single", 0, 5)
++    combined.commit()
++    assert broker.fetch_committed("g", "single", 0) == 5
++    values = [record.value for record in broker.fetch("single", 0, 0).records]
++    assert values == ["m0", "m1", "m2", "m3", "m4"]
++
++
++def test_send_offsets_validation_and_failed_call_stages_nothing(broker: Broker) -> None:
++    broker.produce("single", "m0")
++    broker.produce("single", "m1")
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    tx.send_offsets("g", "single", 0, 1)
++
++    with pytest.raises(ValueError):
++        tx.send_offsets("", "single", 0, 0)
++    with pytest.raises(ValueError):
++        tx.send_offsets("   ", "single", 0, 0)
++    with pytest.raises(UnknownTopicError):
++        tx.send_offsets("g", "missing", 0, 0)
++    with pytest.raises(UnknownPartitionError):
++        tx.send_offsets("g", "single", 3, 0)
++    with pytest.raises(OffsetOutOfRangeError):
++        tx.send_offsets("g", "single", 0, 3)
++    with pytest.raises(OffsetOutOfRangeError):
++        tx.send_offsets("g", "single", 0, -1)
++    with pytest.raises(OffsetOutOfRangeError):
++        tx.send_offsets("g", "single", 0, True)  # type: ignore[arg-type]
++
++    assert broker.fetch_committed("g", "single", 0) is None
++    tx.commit()
++    assert broker.fetch_committed("g", "single", 0) == 1
++
++    next_tx = producer.begin_transaction()
++    with pytest.raises(OffsetOutOfRangeError):
++        next_tx.send_offsets("g", "single", 0, 3)
++    next_tx.send_offsets("g", "single", 0, 2)
++    next_tx.commit()
++    assert broker.fetch_committed("g", "single", 0) == 2
++
++
++# ---------------------------------------------------------------------------
++# last stable offset and read_committed visibility
++# ---------------------------------------------------------------------------
++
++
++def test_lso_blocks_read_committed_until_commit(broker: Broker) -> None:
++    for index in range(5):
++        broker.produce("single", f"r{index}")
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    tx.produce("single", "t5")
++    broker.produce("single", "raw6")
++    tx.produce("single", "t7")
++    assert broker.high_watermark("single", 0) == 8
++    assert broker.last_stable_offset("single", 0) == 5
++
++    page = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.offset for record in page.records] == [0, 1, 2, 3, 4]
++    assert (page.next_offset, page.last_stable_offset, page.high_watermark) == (5, 5, 8)
++    blocked = broker.fetch("single", 0, 5, isolation_level="read_committed")
++    assert blocked.records == []
++    assert (blocked.next_offset, blocked.last_stable_offset) == (5, 5)
++
++    everything = broker.fetch("single", 0, 0, isolation_level="read_uncommitted")
++    assert [record.offset for record in everything.records] == list(range(8))
++    assert everything.last_stable_offset == 5
++
++    tx.commit()
++    assert broker.last_stable_offset("single", 0) == 8
++    after = broker.fetch("single", 0, 5, isolation_level="read_committed")
++    assert [record.value for record in after.records] == ["t5", "raw6", "t7"]
++    assert (after.next_offset, after.last_stable_offset) == (8, 8)
++    full = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.offset for record in full.records] == list(range(8))
++
++
++def test_lso_two_open_transactions_and_late_commit(broker: Broker) -> None:
++    for index in range(5):
++        broker.produce("single", f"r{index}")
++    first_producer = broker.create_producer(transactional=True)
++    second_producer = broker.create_producer(transactional=True)
++    first = first_producer.begin_transaction()
++    second = second_producer.begin_transaction()
++    first.produce("single", "first5")
++    second.produce("single", "second6")
++    assert broker.last_stable_offset("single", 0) == 5
++
++    second.commit()
++    assert broker.last_stable_offset("single", 0) == 5
++    before = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.offset for record in before.records] == [0, 1, 2, 3, 4]
++    assert (before.next_offset, before.last_stable_offset) == (5, 5)
++    hidden = broker.fetch("single", 0, 6, isolation_level="read_committed")
++    assert hidden.records == []
++    assert (hidden.next_offset, hidden.last_stable_offset) == (6, 5)
++
++    first.abort()
++    assert broker.last_stable_offset("single", 0) == 7
++    after = broker.fetch("single", 0, 5, isolation_level="read_committed")
++    assert [record.offset for record in after.records] == [6]
++    assert after.records[0].value == "second6"
++    assert (after.next_offset, after.last_stable_offset) == (7, 7)
++    raw = broker.fetch("single", 0, 5, isolation_level="read_uncommitted")
++    assert [(record.offset, record.value) for record in raw.records] == [
++        (5, "first5"),
++        (6, "second6"),
++    ]
++
++
++def test_lso_advances_to_next_open_transaction(broker: Broker) -> None:
++    for index in range(5):
++        broker.produce("single", f"r{index}")
++    first_producer = broker.create_producer(transactional=True)
++    second_producer = broker.create_producer(transactional=True)
++    first = first_producer.begin_transaction()
++    second = second_producer.begin_transaction()
++    first.produce("single", "t1-a")  # offset 5
++    second.produce("single", "t2-a")  # offset 6
++    first.produce("single", "t1-b")  # offset 7
++    assert broker.last_stable_offset("single", 0) == 5
++
++    first.commit()
++    assert broker.last_stable_offset("single", 0) == 6
++    page = broker.fetch("single", 0, 5, isolation_level="read_committed")
++    assert [(record.offset, record.value) for record in page.records] == [(5, "t1-a")]
++    assert (page.next_offset, page.last_stable_offset) == (6, 6)
++    assert broker.fetch("single", 0, 7, isolation_level="read_committed").records == []
++
++    second.commit()
++    assert broker.last_stable_offset("single", 0) == 8
++    after = broker.fetch("single", 0, 5, isolation_level="read_committed")
++    assert [(record.offset, record.value) for record in after.records] == [
++        (5, "t1-a"),
++        (6, "t2-a"),
++        (7, "t1-b"),
++    ]
++    assert after.next_offset == 8
++
++
++def test_lso_and_commit_are_per_partition(broker: Broker) -> None:
++    broker.produce("t", "a", partition=0)
++    broker.produce("t", "b", partition=0)
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    first = tx.produce("t", "p0", partition=0)
++    second = tx.produce("t", "p1", partition=1)
++    assert (first.partition, first.offset) == (0, 2)
++    assert (second.partition, second.offset) == (1, 0)
++    assert broker.last_stable_offset("t", 0) == 2
++    assert broker.last_stable_offset("t", 1) == 0
++
++    page0 = broker.fetch("t", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in page0.records] == ["a", "b"]
++    assert page0.next_offset == 2
++    page1 = broker.fetch("t", 1, 0, isolation_level="read_committed")
++    assert page1.records == []
++    assert (page1.next_offset, page1.last_stable_offset) == (0, 0)
++
++    tx.commit()
++    assert broker.last_stable_offset("t", 0) == 3
++    assert broker.last_stable_offset("t", 1) == 1
++    committed0 = broker.fetch("t", 0, 2, isolation_level="read_committed")
++    committed1 = broker.fetch("t", 1, 0, isolation_level="read_committed")
++    assert [record.value for record in committed0.records] == ["p0"]
++    assert [record.value for record in committed1.records] == ["p1"]
++
++
++def test_read_committed_skips_aborted_and_applies_limits(broker: Broker) -> None:
++    broker.produce("single", "aaaa")  # offset 0, committed
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    tx.produce("single", "bbbb")  # offset 1, aborted
++    tx.abort()
++    broker.produce("single", "cccc")  # offset 2, committed
++    broker.produce("single", "dddd")  # offset 3, committed
++    assert broker.high_watermark("single", 0) == 4
++    assert broker.last_stable_offset("single", 0) == 4
++
++    limited = broker.fetch("single", 0, 0, max_records=2, isolation_level="read_committed")
++    assert [record.offset for record in limited.records] == [0, 2]
++    assert limited.next_offset == 3
++
++    budget = broker.fetch("single", 0, 0, max_bytes=8, isolation_level="read_committed")
++    assert [record.offset for record in budget.records] == [0, 2]
++    assert budget.next_offset == 3
++
++    tiny = broker.fetch("single", 0, 0, max_bytes=1, isolation_level="read_committed")
++    assert [record.offset for record in tiny.records] == [0]
++    assert tiny.next_offset == 2
++
++    none = broker.fetch("single", 0, 0, max_records=0, isolation_level="read_committed")
++    assert none.records == []
++    assert none.next_offset == 0
++
++
++def test_read_committed_offsets_and_validation_with_open_transaction(broker: Broker) -> None:
++    producer = broker.create_producer(transactional=True)
++    doomed = producer.begin_transaction()
++    doomed.produce("single", "aborted0")
++    doomed.abort()
++    broker.produce("single", "aaaa")  # offset 1
++    broker.produce("single", "bbbb")  # offset 2
++    open_tx = producer.begin_transaction()
++    open_tx.produce("single", "pending3")
++    broker.produce("single", "raw4")
++    assert broker.high_watermark("single", 0) == 5
++    assert broker.last_stable_offset("single", 0) == 3
++
++    visible = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in visible.records] == ["aaaa", "bbbb"]
++    assert (visible.next_offset, visible.last_stable_offset) == (3, 3)
++
++    page = broker.fetch("single", 0, 0, max_bytes=0, isolation_level="read_committed")
++    assert [record.offset for record in page.records] == [1]
++    assert (page.next_offset, page.last_stable_offset) == (2, 3)
++
++    at_lso = broker.fetch("single", 0, 3, isolation_level="read_committed")
++    assert at_lso.records == []
++    assert (at_lso.next_offset, at_lso.last_stable_offset, at_lso.high_watermark) == (3, 3, 5)
++    beyond = broker.fetch("single", 0, 4, isolation_level="read_committed")
++    assert beyond.records == []
++    assert beyond.next_offset == 4
++    at_high = broker.fetch("single", 0, 5, isolation_level="read_committed")
++    assert at_high.records == []
++    assert at_high.next_offset == 5
++
++    with pytest.raises(OffsetOutOfRangeError):
++        broker.fetch("single", 0, 6, isolation_level="read_committed")
++    with pytest.raises(OffsetOutOfRangeError):
++        broker.fetch("single", 0, -1, isolation_level="read_committed")
++    with pytest.raises(ValueError):
++        broker.fetch("single", 0, 0, isolation_level="bogus")
++    with pytest.raises(ValueError):
++        broker.fetch("single", 0, 0, max_records=-1, isolation_level="read_committed")
++    with pytest.raises(ValueError):
++        broker.fetch("single", 0, 0, max_bytes=-1, isolation_level="read_committed")
++
++    raw = broker.fetch("single", 0, 0)
++    assert [record.offset for record in raw.records] == [0, 1, 2, 3, 4]
++    assert (raw.next_offset, raw.last_stable_offset) == (5, 3)
++
++
++def test_read_uncommitted_returns_pending_aborted_and_committed(broker: Broker) -> None:
++    broker.produce("single", "raw0")
++    producer = broker.create_producer(transactional=True)
++    active = producer.begin_transaction()
++    active.produce("single", "pending1")
++    other = broker.create_producer(transactional=True)
++    doomed = other.begin_transaction()
++    doomed.produce("single", "aborted2")
++    doomed.abort()
++    broker.produce("single", "raw3")
++    assert broker.last_stable_offset("single", 0) == 1
++
++    page = broker.fetch("single", 0, 0)
++    assert [(record.offset, record.value) for record in page.records] == [
++        (0, "raw0"),
++        (1, "pending1"),
++        (2, "aborted2"),
++        (3, "raw3"),
++    ]
++    assert (page.next_offset, page.high_watermark, page.last_stable_offset) == (4, 4, 1)
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed.records] == ["raw0"]
++    assert (committed.next_offset, committed.last_stable_offset) == (1, 1)
++
++    active.commit()
++    assert broker.last_stable_offset("single", 0) == 4
++    after = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [(record.offset, record.value) for record in after.records] == [
++        (0, "raw0"),
++        (1, "pending1"),
++        (3, "raw3"),
++    ]
++    assert after.next_offset == 4
++
++
++def test_read_committed_without_open_transactions_matches_baseline(broker: Broker) -> None:
++    for value in ("aaaa", "bbbb", "cccc"):
++        broker.produce("single", value)
++    page = broker.fetch("single", 0, 0, max_bytes=8, isolation_level="read_committed")
++    assert [record.value for record in page.records] == ["aaaa", "bbbb"]
++    assert (page.next_offset, page.last_stable_offset) == (2, 3)
++    empty = broker.fetch("single", 0, 3, isolation_level="read_committed")
++    assert empty.records == []
++    assert empty.next_offset == 3
++
++
++# ---------------------------------------------------------------------------
++# timeouts
++# ---------------------------------------------------------------------------
++
++
++def test_timeout_expires_transaction_at_deadline(broker: Broker) -> None:
++    broker = Broker(transaction_timeout_ms=1000)
++    broker.create_topic("single")
++    broker.produce("single", "raw0")
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    tx.produce("single", "pending1")
++    tx.send_offsets("g", "single", 0, 2)
++    assert broker.high_watermark("single", 0) == 2
++    assert broker.last_stable_offset("single", 0) == 1
++
++    assert broker.advance_time(999) == 999
++    assert tx.state == TransactionState.ACTIVE
++    assert broker.last_stable_offset("single", 0) == 1
++    assert broker.fetch_committed("g", "single", 0) is None
++
++    assert broker.advance_time(1) == 1000
++    assert tx.state == TransactionState.ABORTED
++    assert broker.last_stable_offset("single", 0) == 2
++    assert broker.high_watermark("single", 0) == 2
++    assert broker.fetch_committed("g", "single", 0) is None
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed.records] == ["raw0"]
++    assert (committed.next_offset, committed.last_stable_offset) == (2, 2)
++    raw = broker.fetch("single", 0, 0)
++    assert [record.value for record in raw.records] == ["raw0", "pending1"]
++
++    with pytest.raises(TransactionTimeoutError):
++        tx.commit()
++    with pytest.raises(TransactionTimeoutError):
++        tx.produce("single", "late")
++    with pytest.raises(TransactionTimeoutError):
++        tx.send_offsets("g", "single", 0, 2)
++    assert tx.abort() is None
++    assert tx.state == TransactionState.ABORTED
++
++    replacement = producer.begin_transaction()
++    replacement.produce("single", "after-timeout")
++    replacement.commit()
++    assert broker.last_stable_offset("single", 0) == 3
++    after = broker.fetch("single", 0, 2, isolation_level="read_committed")
++    assert [record.value for record in after.records] == ["after-timeout"]
++
++
++def test_timeout_uses_start_time_custom_value_and_skips_finished(broker: Broker) -> None:
++    broker = Broker(transaction_timeout_ms=10_000)
++    broker.create_topic("single")
++    producer = broker.create_producer(transactional=True)
++
++    assert broker.advance_time(500) == 500
++    short = producer.begin_transaction(timeout_ms=50)
++    short.produce("single", "short")
++    assert broker.advance_time(49) == 549
++    assert short.state == TransactionState.ACTIVE
++    assert broker.advance_time(1) == 550
++    assert short.state == TransactionState.ABORTED
++
++    long_running = producer.begin_transaction()
++    long_running.produce("single", "long", timestamp_ms=10**9)
++    assert broker.advance_time(9_999) == 10_549
++    assert long_running.state == TransactionState.ACTIVE
++    assert broker.advance_time(1) == 10_550
++    assert long_running.state == TransactionState.ABORTED
++
++    committed = producer.begin_transaction(timeout_ms=10)
++    committed.produce("single", "committed")
++    committed.commit()
++    aborted = producer.begin_transaction(timeout_ms=10)
++    aborted.produce("single", "aborted")
++    aborted.abort()
++    broker.advance_time(1_000)
++    assert committed.state == TransactionState.COMMITTED
++    assert aborted.state == TransactionState.ABORTED
++    with pytest.raises(InvalidTransactionStateError):
++        aborted.produce("single", "late")
++
++    for bad in (0, -1, True, "100", 1.5):
++        with pytest.raises(ValueError):
++            producer.begin_transaction(timeout_ms=bad)  # type: ignore[arg-type]
++    usable = producer.begin_transaction()
++    usable.produce("single", "usable")
++    usable.commit()
++
++
++def test_advance_time_expires_only_overdue_transactions(broker: Broker) -> None:
++    broker = Broker(transaction_timeout_ms=500)
++    broker.create_topic("single")
++    first_producer = broker.create_producer(transactional=True)
++    second_producer = broker.create_producer(transactional=True)
++    first = first_producer.begin_transaction(timeout_ms=100)
++    second = second_producer.begin_transaction(timeout_ms=500)
++    first.produce("single", "first")
++    second.produce("single", "second")
++    assert broker.last_stable_offset("single", 0) == 0
++
++    assert broker.advance_time(100) == 100
++    assert first.state == TransactionState.ABORTED
++    assert second.state == TransactionState.ACTIVE
++    assert broker.last_stable_offset("single", 0) == 1
++    page = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert page.records == []
++    assert (page.next_offset, page.last_stable_offset) == (1, 1)
++
++    assert broker.advance_time(400) == 500
++    assert second.state == TransactionState.ABORTED
++    assert broker.last_stable_offset("single", 0) == 2
++    raw = broker.fetch("single", 0, 0)
++    assert [record.value for record in raw.records] == ["first", "second"]
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert committed.records == []
++    assert committed.next_offset == 2
++
++
++# ---------------------------------------------------------------------------
++# epoch takeover and fencing
++# ---------------------------------------------------------------------------
++
++
++def test_fencing_aborts_active_transaction_and_blocks_old_session(broker: Broker) -> None:
++    broker.produce("single", "raw0")
++    old = broker.create_producer(transactional=True)
++    tx = old.begin_transaction()
++    tx.produce("single", "pending1")
++    tx.send_offsets("g", "single", 0, 2)
++    assert broker.last_stable_offset("single", 0) == 1
++
++    new = broker.create_producer(producer_id=old.producer_id)
++    assert new.producer_id == old.producer_id
++    assert new.epoch == old.epoch + 1 == 1
++    assert (new.transactional, new.idempotent) == (True, True)
++
++    assert tx.state == TransactionState.ABORTED
++    assert broker.high_watermark("single", 0) == 2
++    assert broker.last_stable_offset("single", 0) == 2
++    assert broker.fetch_committed("g", "single", 0) is None
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed.records] == ["raw0"]
++    assert (committed.next_offset, committed.last_stable_offset) == (2, 2)
++    raw = broker.fetch("single", 0, 0)
++    assert [record.value for record in raw.records] == ["raw0", "pending1"]
++
++    with pytest.raises(ProducerFencedError):
++        tx.commit()
++    with pytest.raises(ProducerFencedError):
++        tx.produce("single", "late")
++    with pytest.raises(ProducerFencedError):
++        tx.send_offsets("g", "single", 0, 2)
++    assert tx.abort() is None
++
++    with pytest.raises(ProducerFencedError):
++        old.produce("single", "old")
++    with pytest.raises(ProducerFencedError):
++        old.begin_transaction()
++    with pytest.raises(ProducerFencedError):
++        old.next_sequence("single", 0)
++    with pytest.raises(ProducerFencedError):
++        old.produce("missing-topic", "fenced-before-validation")
++    with pytest.raises(ProducerFencedError):
++        old.begin_transaction(timeout_ms=-1)
++
++    assert new.next_sequence("single", 0) == 0
++    fresh = new.begin_transaction()
++    record = fresh.produce("single", "new-epoch")
++    assert (record.offset, record.sequence, record.duplicate) == (2, 0, False)
++    fresh.commit()
++    committed_after = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed_after.records] == ["raw0", "new-epoch"]
++    all_values = [record.value for record in broker.fetch("single", 0, 0).records]
++    assert all_values == ["raw0", "pending1", "new-epoch"]
++
++    third = broker.create_producer(producer_id=old.producer_id)
++    assert third.epoch == 2
++    with pytest.raises(ProducerFencedError):
++        new.produce("single", "stale")
++    assert tx.state == TransactionState.ABORTED
++
++
++def test_fencing_preserves_committed_records_and_other_producers(broker: Broker) -> None:
++    first = broker.create_producer(transactional=True)
++    commit_tx = first.begin_transaction()
++    commit_tx.produce("single", "committed")
++    commit_tx.commit()
++
++    other = broker.create_producer(transactional=True)
++    other_tx = other.begin_transaction()
++    other_tx.produce("single", "pending-other")
++    other_tx.send_offsets("g", "single", 0, 2)
++
++    resumed = broker.create_producer(producer_id=first.producer_id)
++    assert resumed.epoch == 1
++    assert commit_tx.state == TransactionState.COMMITTED
++    page = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in page.records] == ["committed"]
++    assert page.next_offset == 1
++
++    with pytest.raises(ProducerFencedError):
++        first.produce("single", "old-producer")
++    with pytest.raises(ProducerFencedError):
++        commit_tx.produce("single", "old-tx")
++
++    # Fencing one producer leaves the other producer's open transaction alone.
++    assert other_tx.state == TransactionState.ACTIVE
++    assert broker.last_stable_offset("single", 0) == 1
++    other_tx.commit()
++    committed = broker.fetch("single", 0, 0, isolation_level="read_committed")
++    assert [record.value for record in committed.records] == ["committed", "pending-other"]
++    assert broker.fetch_committed("g", "single", 0) == 2
++
++    broker.produce("single", "raw")
++    assert broker.last_stable_offset("single", 0) == 3
++
++
++def test_fencing_resets_sequence_state_for_new_epoch(broker: Broker) -> None:
++    old = broker.create_producer(idempotent=True)
++    first = old.produce("single", "a")
++    second = old.produce("single", "b")
++    assert (first.offset, first.sequence) == (0, 0)
++    assert (second.offset, second.sequence) == (1, 1)
++    assert old.next_sequence("single", 0) == 2
++
++    new = broker.create_producer(producer_id=old.producer_id)
++    assert new.epoch == 1
++    assert new.next_sequence("single", 0) == 0
++    fresh = new.produce("single", "new-a")
++    assert (fresh.offset, fresh.sequence, fresh.duplicate) == (2, 0, False)
++    assert new.next_sequence("single", 0) == 1
++
++    with pytest.raises(ProducerFencedError):
++        old.produce("single", "old")
++    with pytest.raises(ProducerFencedError):
++        old.next_sequence("single", 0)
++    with pytest.raises(ProducerFencedError):
++        old.produce("single", "old", sequence=0)
++
++
++# ---------------------------------------------------------------------------
++# state rules and error precedence
++# ---------------------------------------------------------------------------
++
++
++def test_error_precedence_and_transaction_remains_usable_after_errors(broker: Broker) -> None:
++    producer = broker.create_producer(transactional=True)
++    tx = producer.begin_transaction()
++    tx.produce("single", "ok")
++    tx.send_offsets("g", "single", 0, 1)
++
++    with pytest.raises(UnknownTopicError):
++        tx.produce("missing", "v")
++    with pytest.raises(UnknownPartitionError):
++        tx.produce("single", "v", partition=9)
++    with pytest.raises(ValueError):
++        tx.produce("single", "v", headers={"a": 1})  # type: ignore[dict-item]
++    with pytest.raises(ValueError):
++        tx.produce("single", "v", timestamp_ms=-5)
++    with pytest.raises(OutOfOrderSequenceError):
++        tx.produce("single", "v", sequence=7)
++    assert tx.state == TransactionState.ACTIVE
++    assert broker.high_watermark("single", 0) == 1
++    assert broker.fetch_committed("g", "single", 0) is None
++
++    tx.commit()
++    assert broker.fetch_committed("g", "single", 0) == 1
++    assert [record.value for record in broker.fetch("single", 0, 0).records] == ["ok"]
++
++    # Transaction state is checked before argument validation.
++    with pytest.raises(InvalidTransactionStateError):
++        tx.produce("missing", "v")
++    with pytest.raises(InvalidTransactionStateError):
++        tx.send_offsets("g", "missing", 0, 0)
++    with pytest.raises(InvalidTransactionStateError):
++        tx.commit()
++
++    aborted = producer.begin_transaction()
++    aborted.abort()
++    with pytest.raises(InvalidTransactionStateError):
++        aborted.produce("missing", "v")
++    with pytest.raises(InvalidTransactionStateError):
++        aborted.send_offsets("g", "missing", 0, 0)
++    with pytest.raises(InvalidTransactionStateError):
++        aborted.commit()
++
++
++def test_begin_transaction_rules_and_ids(broker: Broker) -> None:
++    producer = broker.create_producer(transactional=True)
++    first = producer.begin_transaction()
++    assert first.transaction_id == 1
++    first.abort()
++    second = producer.begin_transaction()
++    assert second.transaction_id == 2
++    second.commit()
++    third = producer.begin_transaction()
++    assert third.transaction_id == 3
++    with pytest.raises(InvalidTransactionStateError):
++        producer.begin_transaction()
++    third.abort()
++    assert third.state == "aborted"
++
++    plain = broker.create_producer()
++    with pytest.raises(TransactionError):
++        plain.begin_transaction()

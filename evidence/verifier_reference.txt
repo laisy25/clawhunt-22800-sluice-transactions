@@ -1,0 +1,3 @@
+rubric=100.00/100 resolved=True reward=1 | correctness=True scope=True tests=True quality=True
+invariants: 3/3 seeds, 22185 checks
+public=39 (min 39); quality=15.0/15 conventions=10.0/10 scope=10.0/10 tests=15.0/15 faults=3/3
