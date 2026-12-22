@@ -44,7 +44,7 @@
 ## 5. 可追溯性与原创性校验
 
 - `python identify.py` → 交付内容指纹（`evidence/identify.txt`）。
-- `python identify.py --check` → 与 35 个既有交付、4,377 个文件逐字节比对：**identical-content matches: 2（皆为 boilerplate：`.gitignore`、`pytest.ini`），substantive: 0**，`RESULT: no substantive overlap`（`evidence/identify_check.txt`）。
+- `python identify.py --check` → 与 35 个既有交付、4,000+ 个文件逐字节比对：**identical-content matches: 2（皆为 boilerplate：`.gitignore`、`pytest.ini`），substantive: 0**，`RESULT: no substantive overlap`（`evidence/identify_check.txt`）。
 - `SHA256SUMS` 锁定全部交付文件；`evidence/MANIFEST.sha256` 锁定 evidence 文件（`package_tests.txt` 由验收运行自身生成，故由 `SHA256SUMS` 覆盖）。
 - 试做锚点：`evidence/model_trial/provenance.txt`（模型标识、时间线、隔离说明、文件哈希、试做后修订披露）；`submission/MANIFEST.sha256` 锁定试做提交文件。
 

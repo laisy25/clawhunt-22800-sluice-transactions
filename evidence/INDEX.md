@@ -52,7 +52,7 @@ python scripts/run_local_check.py        # 参考解/基线/缺陷/差分/identi
 | 文件 | 内容 |
 | --- | --- |
 | `identify.txt` | 内容指纹（整体 + 题面/starter/verifier/参考解/文档分组） |
-| `identify_check.txt` | 跨交付去重：35 个既有交付、4,377 文件；identical matches 2（`.gitignore`、`pytest.ini` 两处 boilerplate），**substantive: 0** |
+| `identify_check.txt` | 跨交付去重：35 个既有交付、4,000+ 文件；identical matches 2（`.gitignore`、`pytest.ini` 两处 boilerplate），**substantive: 0** |
 | `MANIFEST.sha256` | 本目录除自身与 `package_tests.txt` 外所有文件的 SHA-256（`package_tests.txt` 由验收运行之后生成，由仓库根 `SHA256SUMS` 覆盖） |
 
 ## 复跑记录（本次交付）

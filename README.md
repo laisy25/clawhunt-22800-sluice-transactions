@@ -15,7 +15,7 @@
 | 1. 一道完整的「消息中间件·Feature Implementation」题：任务、环境、参考解、Rubric、Blocking Criteria 齐全 | `TASK.md` / `harbor/instruction.md`（任务）；`harbor/environment/`（Dockerfile + starter：Sluice 基线 + 39 公开测试 + `docs/SPEC.md`）；`harbor/solution/`（参考解 + 26 项回归 + `solve.sh`）；`RUBRIC.md`；`BLOCKING_CRITERIA.md`；`harbor/tests/`（Harbor 入口 + 隐藏 38 例 + 独立 oracle + 随机差分 + 3 fault + 质量/规范/范围检查） | 参考解 verifier **100.00/100、resolved=true**（`evidence/verifier_reference.json`）；基线 **42.00/100、reward=0**；`evidence/tests.txt` 39 + 26 = **65 passed**、ruff 通过 |
 | 2. Rubric 准确可执行，覆盖代码质量、测试质量、修改范围、代码规范 | `RUBRIC.md` 5 维 100 分：正确性 50（API 5 + 隐藏 35 + 公开 5 + 差分 5）/ **代码质量 15** / **测试质量 15** / **修改范围 10** / **代码规范 10**；`quality_check.py`、`_test_quality + faults/`、`scope_check.py`、`style_check.py` 全部可执行 | 参考解 100；基线 42；强模型试做 100；反例：越界改 `pyproject.toml` 90（BC-2 fail）、占位测试 91（BC-3 fail）、LSO 缺陷 69.79（BC-1 fail）、删 docstring 97（BC-4 fail）——见 `evidence/verifier_*.json` |
 | 3. 附至少一个主流强模型试做结果（输出与判分） | `MODEL_TRIAL.md`、`evidence/model_trial/`：题面、模型报告、提交代码/diff/清单、判分 JSON、来源锚点 | DeepSeek V4.1 Flash（agent 模式，约 17 分钟）：68 passed / ruff 通过（自报+复跑）；隐藏判分 **100.00/100、resolved=true**：隐藏 38/38、差分 3/3（22,185 检查）、测试 29/288/3-3、范围 0 changed/extra |
-| 4. 附来源与授权说明 | `SOURCES_AND_LICENSES.md`、`LICENSE`（MIT）、`LICENSE-DOCS.md`（CC BY 4.0）、`identify.py`、`evidence/MANIFEST.sha256`、`SHA256SUMS` | 全原创；授权明确覆盖 AI 训练、评测与改写加工；无真实数据/凭证/隐私；`identify.py --check`：35 个既有交付、4,377 文件比对，**substantive: 0**（`evidence/identify_check.txt`） |
+| 4. 附来源与授权说明 | `SOURCES_AND_LICENSES.md`、`LICENSE`（MIT）、`LICENSE-DOCS.md`（CC BY 4.0）、`identify.py`、`evidence/MANIFEST.sha256`、`SHA256SUMS` | 全原创；授权明确覆盖 AI 训练、评测与改写加工；无真实数据/凭证/隐私；`identify.py --check`：35 个既有交付、4,000+ 文件比对，**substantive: 0**（`evidence/identify_check.txt`） |
 
 ## 二、题目设计：是什么、难在哪
 
@@ -143,5 +143,5 @@ harbor run -p harbor -a <agent> -m <model>
 
 - 题面、规格、基线、参考解、隐藏用例、独立 oracle、随机差分、3 个注入缺陷、verifier、Rubric、Blocking、文档、证据**全部原创**；未使用第三方代码/数据/图片/模型/真实用户数据；无凭证/隐私；试做产出为 DeepSeek 模型在本题面下的输出，不含第三方内容。
 - 授权：代码 **MIT**（`LICENSE`）；文档/题面/Rubric/Blocking/证据叙述 **CC BY 4.0**（`LICENSE-DOCS.md`）；合成数据、判分输出与试做输出 **CC0 1.0**。明确覆盖 **AI 模型训练、评测、微调与改写加工**、商业使用与再分发（署名即可）。
-- 可追溯：`python identify.py` 内容指纹；`evidence/MANIFEST.sha256`；`identify.py --check` 与 35 个既有交付、4,377 文件比对 **0 实质重复**（`evidence/identify_check.txt`）。
+- 可追溯：`python identify.py` 内容指纹；`evidence/MANIFEST.sha256`；`identify.py --check` 与 35 个既有交付、4,000+ 文件比对 **0 实质重复**（`evidence/identify_check.txt`）。
 - 详见 `SOURCES_AND_LICENSES.md`；全部实跑原始输出见 `evidence/INDEX.md`。
