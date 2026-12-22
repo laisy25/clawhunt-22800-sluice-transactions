@@ -46,7 +46,7 @@ def main() -> int:
         "instruction_sha256": sha256(INSTRUCTION),
     }
     target = VERIFIER / "manifest.json"
-    target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {target} ({len(protected)} protected files)")
     for rel in protected:
         print(f"  protected: {rel}")

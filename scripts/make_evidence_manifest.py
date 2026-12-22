@@ -24,7 +24,7 @@ def main() -> int:
         rel = path.relative_to(EVIDENCE).as_posix()
         lines.append(f"{sha256(path)}  {rel}")
     target = EVIDENCE / "MANIFEST.sha256"
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"wrote {target} ({len(lines)} files)")
     return 0
 

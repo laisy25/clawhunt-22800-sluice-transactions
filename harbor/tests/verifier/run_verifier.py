@@ -719,12 +719,12 @@ def _emit(result: dict[str, Any], args: argparse.Namespace) -> None:
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text + "\n", encoding="utf-8")
+        out_path.write_text(text + "\n", encoding="utf-8", newline="\n")
     if args.reward_dir:
         reward_dir = Path(args.reward_dir)
         reward_dir.mkdir(parents=True, exist_ok=True)
-        (reward_dir / "reward.txt").write_text(f"{result['reward']:.0f}\n", encoding="utf-8")
-        (reward_dir / "rubric.json").write_text(text + "\n", encoding="utf-8")
+        (reward_dir / "reward.txt").write_text(f"{result['reward']:.0f}\n", encoding="utf-8", newline="\n")
+        (reward_dir / "rubric.json").write_text(text + "\n", encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

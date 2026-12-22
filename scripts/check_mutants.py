@@ -92,7 +92,7 @@ def main() -> int:
         print(text)
         out = ROOT / "evidence" / "mutants.txt"
         out.parent.mkdir(exist_ok=True)
-        out.write_text(text, encoding="utf-8")
+        out.write_text(text, encoding="utf-8", newline="\n")
         return 0 if caught_total == 3 else 1
     finally:
         shutil.rmtree(temp, ignore_errors=True)

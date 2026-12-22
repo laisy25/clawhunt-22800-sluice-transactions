@@ -60,7 +60,7 @@ def main() -> int:
                 text = path.read_text(encoding="utf-8")
                 if old in text:
                     count += text.count(old)
-                    path.write_text(text.replace(old, new), encoding="utf-8")
+                    path.write_text(text.replace(old, new), encoding="utf-8", newline="\\n")
             if count != 1:
                 raise SystemExit(f"{name}: expected exactly one replacement, found {count}")
         print(f"built {name}")
